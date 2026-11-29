@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="260" viewBox="0 0 1200 260" role="img" aria-label="Make your own context meter, free">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#edf7f0"/>
+      <stop offset="0.55" stop-color="#eef5f7"/>
+      <stop offset="1" stop-color="#f7f4ec"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="260" rx="28" fill="url(#bg)"/>
+  <text x="60" y="90" font-family="Segoe UI, system-ui, sans-serif" font-size="46" font-weight="700" fill="#18241d">Make your own context meter</text>
+  <text x="60" y="130" font-family="Segoe UI, system-ui, sans-serif" font-size="21.5" fill="#485a50">One calm row for context, prompt cache, plan limits, and cost. Free, with AI, no code.</text>
+  <g font-family="Consolas, 'Cascadia Mono', monospace" font-size="14.5" font-weight="600">
+    <rect x="60" y="160" width="248" height="36" rx="9" fill="#2d6a4f"/><text x="76" y="183" fill="#ffffff">Context ██████░░░░ 62%</text>
+    <rect x="318" y="160" width="176" height="36" rx="9" fill="#1b7a68"/><text x="334" y="183" fill="#ffffff">Cache ● 42m</text>
+    <rect x="504" y="160" width="212" height="36" rx="9" fill="#355c7d"/><text x="520" y="183" fill="#ffffff">5h 45%, 2h 10m</text>
+    <rect x="726" y="160" width="144" height="36" rx="9" fill="#5b6770"/><text x="742" y="183" fill="#ffffff">Week 38%</text>
+    <rect x="880" y="160" width="200" height="36" rx="9" fill="#8c5a2b"/><text x="896" y="183" fill="#ffffff">Session $4.20</text>
+  </g>
+  <rect x="60" y="214" width="1080" height="6" rx="3" fill="#2d6a4f" opacity="0.30"/>
+</svg>

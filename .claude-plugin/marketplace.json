@@ -8,7 +8,7 @@
     {
       "name": "context-meter",
       "source": "./mods/context-meter",
-      "description": "Shows how full the context is, the 5-hour limit with time left, what fills the window, and tokens by kind, plus a Forest color theme"
+      "description": "One row for the whole chat: context fill, prompt cache countdown, 5-hour and weekly limits, and session cost — plus attention band, side panel, /meter, /keepwarm, /board, /handoff, and a Forest color theme"
     },
     {
       "name": "done-ping",

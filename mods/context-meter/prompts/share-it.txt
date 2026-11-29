@@ -1,0 +1,5 @@
+Make a copy of my context meter mod that I can share with a friend. Build it in a separate folder and don't touch the copy I use.
+- None of my data: no saved counts, no heartbeats, no handoff files, no logs, and none of my personal names or folder paths anywhere. Search the whole copy to prove it's clean.
+- Keep neutral public defaults (for example, near-limit marks off by default) and include the MIT license file plus any third-party license notices.
+- Package it as a plugin marketplace folder, with a short "How to add it" in plain words: how to add the marketplace and install the mod, that it needs Claude Code, how to see it (start a new session, then type /meter and /meter panel), and how to turn it off or remove it.
+- Run `claude plugin validate` and `claude plugin test` on the clean copy, check that it installs cleanly in a fresh session, and tell me what you checked.

@@ -1,21 +1,35 @@
 {
   "name": "context-meter",
-  "version": "0.8.1",
-  "description": "A context meter: how full the context is, the 5-hour limit with time left, what fills the window, and tokens by kind (input, output, cache), plus a Forest color theme",
+  "version": "1.0.0",
+  "description": "One row for the whole chat: how full the context is, whether the prompt cache is warm, the 5-hour and weekly limits, and the session's cost. Plus what fills the window, tokens by kind, keep warm, every chat on one board, and a handoff to a fresh chat. It only shows; it never asks before a send.",
+  "author": { "name": "petercarter19-hue" },
   "types": "./types/index.d.ts",
   "license": "MIT",
   "userConfig": {
-    "underReplies": {
-      "type": "boolean",
-      "title": "Meter under each reply",
-      "description": "Show a one-line context meter beneath each of Claude's replies",
-      "default": true
+    "replyLine": {
+      "type": "string",
+      "title": "Line under replies",
+      "description": "Show the one-line meter under a reply: only when the context moved 5 points or the cache was rewritten (changes), under every reply (always), or never (off)",
+      "options": ["changes", "always", "off"],
+      "default": "changes"
     },
     "reportAtStart": {
       "type": "boolean",
       "title": "Full report at start",
-      "description": "Show the full context report at the start of each session (only you see it; Claude does not read it)",
+      "description": "Show the full report at the start of each session (only you see it; Claude does not read it)",
       "default": true
+    },
+    "limitMarks": {
+      "type": "boolean",
+      "title": "Near-limit marks",
+      "description": "Show \"near 5h limit\" at 94% of the 5-hour limit and \"near weekly limit\" at 96% of the week",
+      "default": false
+    },
+    "handoffFolder": {
+      "type": "string",
+      "title": "Handoff folder",
+      "description": "Where handoff copies are saved. Empty saves them under .claude/mods-data/context-meter/handoffs in your user folder",
+      "default": ""
     }
   }
 }

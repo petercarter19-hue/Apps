@@ -1,0 +1,82 @@
+I want to build a mod for Claude Code called [context-meter]: one calm status row under the prompt box that shows how full my context window is, whether my prompt cache is warm, my 5-hour and weekly usage limits, and what the session has cost — plus a one-row attention band above the prompt only when something needs action, a docked side panel with every chat on this computer, and quick commands for keep-warm and session handoff. I'm not technical and I've never coded. Build it step by step, show me something working after each step, and test what you can yourself before asking me.
+
+FREE, ON MY COMPUTER
+- It's a Claude Code plugin (plain JavaScript `.mjs` hooks module, no build step needed). No paid third-party services, no extra accounts, no external servers. Everything stays on my computer.
+- The only network requests the mod ever makes are keep-warm pings (`$.model.fork`), and only while I explicitly have keep warm turned on.
+- First check which version of Claude Code I have and whether I use the desktop app or the terminal. Tell me in one line what you found.
+- While we build, load it as a development mod that reloads when it changes. If I already have another copy of this mod (or a separate cache-keeper mod) enabled, turn that copy off first so commands and hotkeys do not clash.
+
+CORE RULE: SHOW ONLY, NEVER INTERRUPT
+- It only shows information. It never asks a yes/no question before a send, never returns drop/deny on `prompt.submit`, and never holds a message back.
+
+WHAT IT SHOWS
+1. ONE FIXED FIVE-PART STATUS ROW UNDER THE PROMPT
+   Always the same five parts, in the same order:
+   `Context ██████░░░░ 62%  ·  Cache ● 42m  ·  5h 45%, 2h 10m  ·  Week 38%  ·  Session $4.20`
+   - Context: a 10-block fill bar (`█` / `░`) and whole percent.
+   - Cache:
+     - `● 42m` while warm (time left in the cache window, auto-measured 60 min or 5 min).
+     - `● in use` while Claude is actively working (countdown pauses so it never shows stale numbers).
+     - `◐ 4m 20s` when under 5 minutes left (cooling, counting down in 10-second steps).
+     - `○ cold, rewrite 180k ($1.10)` once expired, showing estimated rewrite tokens and list-price cost.
+     - `◆ kept to 3:40pm` while keep warm is active.
+     - `○ none yet` before the first request.
+   - 5h: percent of the 5-hour limit used and time until reset (`5h –` if unavailable or already reset).
+   - Week: percent of the weekly limit used (`Week –` if unavailable or already reset).
+   - Session: total session cost at API list prices (note clearly in reports that on a subscription this counts against plan limits, not a bill).
+   - A sixth part appears ONLY while another active chat on this computer needs attention: `1 chat waiting on you` or `2 chats cooling`.
+
+2. ONE-ROW ATTENTION BAND ABOVE THE PROMPT (QUIET UNTIL NEEDED)
+   - Draw nothing above the prompt when everything is calm (never draw an empty row with a lone button — for example, 70–79% context with nothing else wrong draws no band).
+   - Appear as one clean row ONLY when: a big chat (default [150k] tokens) is cooling or cold, context reaches [80]%+, a plan limit reaches [80]%+, keep warm is on, or a handoff is ready/running.
+   - Show only useful buttons with single-key hotkeys:
+     - `keep warm` (`1`) while a big chat is cooling; `stop warm` (`1`) while kept warm.
+     - `handoff` (`h`) when context is 70%+ or a big chat is cold (while the band is shown).
+     - `clear and continue` (`c`) once a handoff summary is ready.
+
+3. ONE DOCKED SIDE PANEL (`/meter panel` AND `/board`)
+   - Opens ONLY when I ask for it. Works cleanly on desktop, terminal, VS Code, and mobile (even narrow 24-column widths).
+   - Top half (this chat): fill %, 20-block bar, token counts, expandable `▸ Show details` / `▾ Hide details`, cache status + `keep warm` button, "What's in it" category bars (Messages, System tools, Skills, System prompt, etc.), token tallies for This session / Last reply / Today (input, output, cache read, cache write, % from cache), and 5h + Weekly limits.
+   - Bottom half (`All chats`): every open Claude Code chat on this computer sorted by urgency (waiting first, then working, then idle), showing state, context bar, cache timer, cost, running subagents, and a `keep warm` button for other big chats (delivered through the shared plugin store).
+
+4. COMMANDS, SKILL, OPTIONS, AND THEME
+   - `/meter`: short 6-line summary; `/meter full`: full report + today's totals + version; `/meter panel`: open side panel; `/meter debug`: diagnostic view (screens, status line, last problem, options, chat count); `/meter ttl 5|60|auto`, `/meter big 150k`, `/meter alerts on|off`.
+   - `/keepwarm [hours|off]`: keep this chat's cache warm for [4 hours] by default (capped at 24h), sending a tiny `$.model.fork` ping shortly before expiry.
+   - `/board`: opens the side panel on visual surfaces, or prints a clean text table where there is no screen.
+   - `/handoff` and `/handoff continue`: runs a bundled `session-handoff` skill (structured chat-only summary with fixed headings), strips any preamble before `# Session Handoff`, saves a local markdown backup in my handoff folder, and lets `clear and continue` (or pressing `c`) run `/clear` and submit the handoff as the fresh chat's first prompt (falling back to filling the prompt box if submit fails).
+   - Line under replies (`replyLine`, default [changes]): show a one-line meter with that reply's own cost under replies when context moved 5+ points or the cache was rewritten (`changes`), under every reply (`always`), or never (`off`). Do not repeat the session total on the reply line or cold band text.
+   - Full report at start (`reportAtStart`, default [true]): post the full report once at session start as a local system note (only I see it; Claude does not read it).
+   - Near-limit marks (`limitMarks`, default [false]): off by default; when turned on, show neutral labels `near 5h limit` at [94]% and `near weekly limit` at [96]%.
+   - Handoff folder (`handoffFolder`, default empty -> `.claude/mods-data/context-meter/handoffs` in my user folder).
+   - Include the [Forest] dark color theme (`themes/forest.json`) selectable via `/theme`.
+
+PRIVACY AND SAFETY
+- Everything stays on my computer: per-chat heartbeats, shared account limits, and daily token tallies in the mod's own plugin store, plus local handoff markdown backups.
+- Support optional recording-mode masking (if `.claude/mods-data/recording.json` has `on: true`, mask chat labels and, in strict mode, hide dollar amounts as `$•••`).
+- Never fail silently: if the store, UI, or usage call fails, keep the session running and record the error under "Last problem" in `/meter debug`.
+- Tests use a fake clock, fake store, and fake env (`claude-code/testing`). They never touch my real settings, real sessions, or screen.
+
+WHAT WE LEARNED BUILDING ONE (do these from the start)
+- Skip `classic.SessionStart` hooks (they trigger engine "hook was skipped" notices when another plugin handles it first). Reset session id, cache timer, fill, and `lastRequestCtx` in `session.end` on both `clear` and `resume`, then schedule a one-shot 1.5-second refresh so the row updates right away.
+- Before a chat's first reply, the engine may report `0%` with `0` tokens while still providing a category breakdown. Treat `0%` with `0` tokens as no reading yet, and estimate initial fill from the `kind === 'used'` breakdown categories until a real reading arrives.
+- Plan limits belong to the account, not one chat: share the latest reading across chats via the plugin store, ignore expired reset windows, ignore future-dated timestamps (more than 1 minute ahead), and validate field types so corrupt records never break the row.
+- Detect cold restarts against the previous main-loop request's input size (`lastRequestCtx`), not `S.ctx` (which a usage measurement can raise before a large file read), and skip the first request after compaction.
+- In keep-warm pings, check that the reply actually answered (`!(reply.isAnswered === false && reply.reason !== 'empty-reply')`) and actually read the cache rather than rewriting it — failed API calls still carry a `usage` object and must turn keep warm off immediately.
+- Keep cost numbers where they belong: reply cost on the under-reply line, rewrite estimate on the cold-cache text, and session total on the status row, `/meter`, panel, and `/board`.
+- Clip long labels and waiting-for messages from other chats so malformed heartbeats never overflow a narrow 24-column panel.
+- Include MIT licensing and credit Nate Herk's Cache Keeper (MIT) if adapting its pricing, formatting, privacy, or handoff modules.
+
+BUILD ORDER (all of it by the end)
+1. The fixed 5-part status row under the prompt, shared account limits, pre-reply breakdown estimate, and `/meter` + `/meter full` + `/meter debug`.
+2. Prompt cache tracking (warm, in use, cooling in 10s steps, cold with rewrite cost), cold-restart detection, and `/keepwarm`.
+3. The one-row attention band above the prompt (only when needed) and the under-reply line.
+4. The docked side panel (`/meter panel`) and multi-chat heartbeat board (`/board` + sixth status-row part).
+5. The `/handoff` workflow (`session-handoff` skill, local backup, `clear and continue`), the Forest theme, and full edge-case tests.
+
+HOW TO WORK WITH ME
+- Plain English, short answers. Pick sensible defaults and tell me what you picked; don't ask me technical questions.
+- Short plan first, then build. No long research reports.
+- If I mention a new idea, add it to the list instead of building it, unless I say "now".
+- After each step, run `claude plugin validate` and `claude plugin test`, tell me plainly what you tested and what you couldn't, and tell me exactly what to do to see it (for example "start a new session" or "type /meter panel").
+
+Start with step 1.
