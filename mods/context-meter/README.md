@@ -103,5 +103,5 @@ Every lesson from building version 1.0.0 is already built into the kickoff promp
 
 ## License and credit
 
-- Context Meter is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 petercarter19-hue`).
+- Context Meter is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Pete Carter`).
 - The prompt cache countdown, rewrite-cost pricing, keep warm, all-chats board, recording-mode privacy masking, and session handoff workflow incorporate and adapt **Cache Keeper** by **Nate Herk** (also MIT, see [LICENSE-cache-keeper](LICENSE-cache-keeper)): specifically `hooks/pricing.mjs`, `hooks/fmt.mjs`, `hooks/privacy.mjs`, `skills/session-handoff/SKILL.md`, and ported cache/board/handoff logic in `hooks/register.mjs`.

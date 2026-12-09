@@ -287,4 +287,4 @@ Make a copy of my context meter mod that I can share with a friend. Build it in 
 
 ---
 
-**License & credit:** Context Meter is released under the [MIT License](LICENSE) (`Copyright (c) 2026 petercarter19-hue`). Its prompt cache tracking, pricing math (`hooks/pricing.mjs`), formatting (`hooks/fmt.mjs`), recording-mode privacy masking (`hooks/privacy.mjs`), `skills/session-handoff/SKILL.md`, and ported keep-warm/board/handoff flows incorporate and adapt **Cache Keeper** by **Nate Herk** (MIT, [LICENSE-cache-keeper](LICENSE-cache-keeper)).
+**License & credit:** Context Meter is released under the [MIT License](LICENSE) (`Copyright (c) 2026 Pete Carter`). Its prompt cache tracking, pricing math (`hooks/pricing.mjs`), formatting (`hooks/fmt.mjs`), recording-mode privacy masking (`hooks/privacy.mjs`), `skills/session-handoff/SKILL.md`, and ported keep-warm/board/handoff flows incorporate and adapt **Cache Keeper** by **Nate Herk** (MIT, [LICENSE-cache-keeper](LICENSE-cache-keeper)).

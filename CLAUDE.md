@@ -1,6 +1,6 @@
 # Apps: Claude Code mods
 
-This repository is a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`, name `apps`) holding the mods, each in its own folder under `mods/`. A mod is a plugin of function hooks: a TypeScript module the engine loads and calls through `$`, the engine interface.
+This repository is a Claude Code plugin marketplace (`.claude-plugin/marketplace.json`, name `apps`) holding the mods, each in its own folder under `mods/`. The apps and skills in the other folders mostly have their own `CLAUDE.md`; this file covers the mods. A mod is a plugin of function hooks: a TypeScript or JavaScript module the engine loads and calls through `$`, the engine interface.
 
 Many people who use these mods are not programmers, and many work on Windows in the Claude desktop app and PowerShell. Explain in plain words, give exact commands to paste, and say what they will see.
 
@@ -24,8 +24,9 @@ Check every change before committing (in PowerShell, `claude` is `claude.cmd`; s
 ```
 claude.cmd plugin validate <mod folder>
 claude.cmd plugin test <mod folder>
-npx tsc -p <mod folder>
 ```
+
+`mods/mood-strip` is the one mod with a `tsconfig.json`, so for it also run `npx tsc -p mods/mood-strip`.
 
 `plugin validate` on the repository root checks the marketplace too.
 
@@ -42,7 +43,7 @@ An installed plugin only changes after `plugin update` and a restart. While deve
 1. Bump `version` in the mod's `plugin.json` (and `VERSION` in `mods/context-meter/hooks/register.mjs`, which `/meter full` and `/meter debug` print).
 2. Update the mod's `README.md`, and the table in the root `README.md` and `marketplace.json` when a mod is added or its summary changes.
 3. Validate and test as above, commit, push to `main`.
-4. On the PC: `claude.cmd plugin marketplace update apps`, then `claude.cmd plugin update <mod>@apps`, then fully restart the app. A new mod: `claude.cmd plugin install <mod>@apps`.
+4. On your computer: `claude.cmd plugin marketplace update apps`, then `claude.cmd plugin update <mod>@apps`, then fully restart the app. A new mod: `claude.cmd plugin install <mod>@apps`.
 
 ## What the engine allows (learned building these)
 
