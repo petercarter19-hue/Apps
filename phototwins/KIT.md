@@ -13,13 +13,13 @@ Your computer probably holds the same photo several times: once from the phone, 
 
 1. [🎯 What you'll end up with](#1--what-youll-end-up-with)
 2. [🧰 What you need](#2--what-you-need)
-3. [🛠️ Get set up (10 minutes)](#3--get-set-up-10-minutes)
+3. [🛠️ Get set up (10 minutes)](#3-%EF%B8%8F-get-set-up-10-minutes)
 4. [🎨 Choose your options](#4--choose-your-options)
 5. [💬 The one message that builds it](#5--the-one-message-that-builds-it)
 6. [🧪 Try each step](#6--try-each-step)
 7. [✨ Make it your own](#7--make-it-your-own)
 8. [🩹 When something goes wrong](#8--when-something-goes-wrong)
-9. [🛡️ Stay safe](#9--stay-safe)
+9. [🛡️ Stay safe](#9-%EF%B8%8F-stay-safe)
 10. [🎁 Give it to a friend](#10--give-it-to-a-friend)
 11. [📖 Words you'll hear](#11--words-youll-hear)
 
