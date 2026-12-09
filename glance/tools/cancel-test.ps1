@@ -14,7 +14,7 @@ param(
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'TestLib.ps1')
-if (-not (Test-Path $HogExe)) { throw 'publish the hog first (see README, Building)' }
+if (-not (Test-Path $HogExe)) { throw 'publish the hog first (see README, Tests)' }
 
 # The hog's row in the app's own preview: its End button rectangle and whether the row is armed.
 function Get-HogRow($t, [int]$HogId) {

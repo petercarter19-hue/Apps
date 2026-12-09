@@ -42,13 +42,13 @@ Every lesson from our own build is already a line in the kickoff message. That i
 
 ## Build the finished code instead
 
-Want to skip to the end, or see how yours compares? Download it from the [repository's main page](https://github.com/petercarter19-hue/Apps) (the green **Code** button, then **Download ZIP**), unzip it, open the `glance` folder in your AI app (any of them), and say:
+Want to skip to the end, or see how yours compares? Download it from the [repository's main page](https://github.com/petercarter19-hue/Apps) (the green **Code** button, then **Download ZIP**), unzip it, open the **glance** folder inside it (the ZIP holds several apps; you only need this one) in your AI app (any of them), and say:
 
 ```text
 Build this app into one file I can double-click, then start it. Install Microsoft's free .NET SDK first if it's missing.
 ```
 
-Or, if you have the [.NET 10 SDK](https://dotnet.microsoft.com/download), run this in the `glance` folder:
+Or, if you have the [.NET 10 SDK](https://dotnet.microsoft.com/download), run this in the **glance** folder:
 
 ```
 dotnet publish Glance.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o dist
@@ -63,9 +63,10 @@ The app is `dist\Glance.exe`. Because you built it on your own PC, Windows opens
 - **The number by the clock** is your memory use. Green under 60%, amber to 85%, red above. When memory crosses 90%, it pulses red once.
 - **Hover** the number to open the card. You'll see memory and CPU meters, the app that grew the most in the last 10 minutes, and the top ten apps, one row per app.
 - **End takes two clicks.** The first click turns the button into a red "End?"; the second ends the app. Windows' own parts show a lock instead, and Windows Explorer gets "Restart". If Windows refuses, the button offers **As admin**.
-- **Click** the number to pin the card open. **Right-click** it for the menu: Show CPU tile, Start with Windows, Open Task Manager, Remove from this PC, Quit.
+- **Click** the number to pin the card open. **Right-click** it for the menu: Show CPU tile, Start with Windows, Open Task Manager, About Glance, Remove Glance from this PC..., Quit Glance.
 - **Can't see the number?** Windows tucks new icons under the **^** arrow by the clock. Click it and drag the number onto the taskbar.
 - **To restart it,** open it again from the Start menu.
+- **It starts with Windows.** The first time it runs, Glance turns on **Start with Windows** and adds itself to the Start menu. Untick **Start with Windows** in the right-click menu to stop that.
 
 End works like Task Manager's "End task": anything unsaved in that app is lost.
 
@@ -100,7 +101,7 @@ C# / .NET 10 WinForms, no main window, Windows 10 or 11 (64-bit).
 - `message-test.ps1` and `hover-test.ps1` send Windows' own hover and click events to the test copy's own window.
 - `smoke-test.ps1` runs End against a test program that holds 3 GB.
 - `safety-lint.ps1` checks that none of those scripts can capture the screen, move the pointer, press keys, stop a program by name or another way, post messages to a window that isn't the test copy's, or touch your real Glance state. Run it whenever you change a script; `safety-lint-selftest.ps1` proves the lint catches each of those.
-- **Before running them:** publish `tools\Hog` into `tools\Hog\dist` first (the scripts that use it take `-HogDir` or `-HogExe` if you put it elsewhere).
+- **Before running them:** build the small test program the End tests use. It holds memory on purpose: the End tests hold 3 to 4 GB while they run, so skip them on a PC with little free memory. From this folder, run `dotnet publish tools\Hog\Hog.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o tools\Hog\dist`. That makes `tools\Hog\dist\GlanceHog.exe`; the scripts that use it take `-HogDir` or `-HogExe` if you put it elsewhere.
 - **How the test copy stays separate:** the scripts set two environment variables for the copy they start. `GLANCE_TEST_NS` (1 to 24 letters or digits) gives it its own single-copy lock, quit signal, Start with Windows entry, shortcut and window titles. `GLANCE_TEST_DIR` (a full path) gives it its own settings folder. They exist for tests only; a bad value (including a folder that is, contains or sits inside your real `%LocalAppData%\Glance`) makes Glance refuse to start (exit code 2) rather than fall back to the real names. A test copy never writes the real Start with Windows key at all: it keeps that record in a file in its own settings folder, so a test that is killed half-way can't leave anything that starts at sign-in.
 - `disposable-vm-only\` holds the one experiment that does need a real pointer and a real screen. It refuses to run anywhere except Windows Sandbox, and nothing runs it for you.
 
@@ -112,4 +113,4 @@ C# / .NET 10 WinForms, no main window, Windows 10 or 11 (64-bit).
 
 ## License
 
-[MIT](../LICENSE): use it, change it, share it.
+[MIT](LICENSE): use it, change it, share it.

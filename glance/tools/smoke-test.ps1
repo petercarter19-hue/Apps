@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Drawing
 . (Join-Path $PSScriptRoot 'TestLib.ps1')
-if (-not (Test-Path $HogExe)) { throw 'publish the hog first (see README, Building)' }
+if (-not (Test-Path $HogExe)) { throw 'publish the hog first (see README, Tests)' }
 New-Item -ItemType Directory -Force $ShotDir | Out-Null
 Get-ChildItem $ShotDir -Filter *.png -ErrorAction SilentlyContinue | Remove-Item -Force
 

@@ -18,7 +18,7 @@ Opening the app again restarts it; `Glance.exe --quit` closes it.
 ## Test it
 
 - `dotnet run --project tools\Tests -c Release` runs the End-safety tests (made-up processes and owners; nothing real is ended).
-- `tools\release-test.ps1` runs 34 checks. Publish `tools\Hog` into `tools\Hog\dist` with the same command first.
+- `tools\release-test.ps1` runs 34 checks. Build the test program first: `dotnet publish tools\Hog\Hog.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o tools\Hog\dist`.
 - `tools\message-test.ps1`, `tools\hover-test.ps1` and `tools\smoke-test.ps1` send Windows' own hover and click events to a test copy of the app.
 - `tools\cancel-test.ps1` checks that an armed End is cancelled when the card hides.
 - `tools\safety-lint.ps1` (and `safety-lint-selftest.ps1`, which proves it works) checks the test scripts for anything that touches the person's screen, pointer, keys or real Glance. Run it after changing a script.
