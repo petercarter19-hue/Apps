@@ -43,6 +43,8 @@ DirExistsWarning=no
 ; (Inno would otherwise re-tick the earlier run's tasks on a silent reinstall, so an unticked sign-in box or /TASKS="" could never be told from the old choice; the wizard re-ticks it itself when the entry exists)
 UsePreviousTasks=no
 PrivilegesRequired=lowest
+; overwrite on upgrade so older releases' broad UninstallDelete rules are never inherited into unins000.dat
+UninstallLogMode=overwrite
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutDir}

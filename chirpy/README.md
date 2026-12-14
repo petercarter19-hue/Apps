@@ -20,7 +20,7 @@ The [older checksum in this folder](Chirpy-Setup.exe.sha256) applies only to Chi
 
 ## What's new in 1.1.1
 
-- Chirpy checks the text box and selection again before typing. If typing stops partway, check the box before copying the rest.
+- Chirpy checks the text box and selection again before typing. If typing stops partway, check the box before copying your text.
 - If Chirpy cannot save your words to History, you can still copy them. Chirpy also warns you if Windows cannot restore your clipboard.
 - If removal fails, Chirpy tells you which items are still on your PC.
 

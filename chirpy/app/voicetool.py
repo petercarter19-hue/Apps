@@ -283,6 +283,28 @@ class _INPUT(ctypes.Structure):
     _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
 
 _UNICODE_CHUNK_SIZE = 16
+_UNICODE_KEY_DELAY = 0.002
+
+
+def _char_unicode_events(ch):
+    """Build SendInput KEYBDINPUT events (keydown + keyup) for one normalized character."""
+    if ch == "\n":
+        vk_ret = getattr(win32con, "VK_RETURN", 0x0D)
+        return [
+            _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_ret, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))),
+            _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_ret, wScan=0, dwFlags=0x0002, time=0, dwExtraInfo=0))),
+        ]
+    utf16 = ch.encode("utf-16-le")
+    units = [int.from_bytes(utf16[j:j + 2], "little") for j in range(0, len(utf16), 2)]
+    events = [
+        _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=0x0004, time=0, dwExtraInfo=0)))
+        for u in units
+    ]
+    events.extend(
+        _INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=0x0006, time=0, dwExtraInfo=0)))
+        for u in units
+    )
+    return events
 
 
 def _send_unicode_text(text, should_continue=None):
@@ -301,32 +323,17 @@ def _send_unicode_text(text, should_continue=None):
             return False
         pos = 0
         while pos < len(normalized):
-            if emitted > 0 and mid_check is not None and not mid_check():
+            if emitted > 0 and (emitted % chunk_size == 0) and mid_check is not None and not mid_check():
                 return "paste_partial"
-            events = []
-            chars_in_chunk = 0
-            while pos < len(normalized) and chars_in_chunk < chunk_size:
-                ch = normalized[pos]
-                pos += 1
-                chars_in_chunk += 1
-                if ch == "\n":
-                    vk_ret = getattr(win32con, "VK_RETURN", 0x0D)
-                    events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_ret, wScan=0, dwFlags=0, time=0, dwExtraInfo=0))))
-                    events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk_ret, wScan=0, dwFlags=0x0002, time=0, dwExtraInfo=0))))
-                    continue
-                utf16 = ch.encode("utf-16-le")
-                units = [int.from_bytes(utf16[j:j + 2], "little") for j in range(0, len(utf16), 2)]
-                for u in units:
-                    events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=0x0004, time=0, dwExtraInfo=0))))
-                for u in units:
-                    events.append(_INPUT(type=1, u=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0, wScan=u, dwFlags=0x0006, time=0, dwExtraInfo=0))))
+            events = _char_unicode_events(normalized[pos])
+            pos += 1
             arr = (_INPUT * len(events))(*events)
             sent = user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
             if sent != len(events):
                 return "paste_unconfirmed" if (emitted or sent > 0) else False
-            emitted += chars_in_chunk
+            emitted += 1
             if pos < len(normalized):
-                time.sleep(0.002)
+                time.sleep(_UNICODE_KEY_DELAY)
     return True
 
 
@@ -371,8 +378,15 @@ def paste(text, should_continue=None, on_restore_failed=None):
     partial_ours = None
 
     def owns_open_clipboard():
-        return (win32clipboard.IsClipboardFormatAvailable(_cf_paste_owner)
-                and win32clipboard.GetClipboardData(_cf_paste_owner) == owner_token)
+        try:
+            if not win32clipboard.IsClipboardFormatAvailable(_cf_paste_owner):
+                return False
+            raw = win32clipboard.GetClipboardData(_cf_paste_owner)
+        except Exception:
+            return False
+        if isinstance(raw, (bytes, bytearray)):
+            return bytes(raw[:len(owner_token)]) == owner_token
+        return raw == owner_token
 
     def restore_open():
         win32clipboard.EmptyClipboard()
@@ -413,15 +427,15 @@ def paste(text, should_continue=None, on_restore_failed=None):
         except Exception:
             return False, "format_error" if changed else "locked"
         finally:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
             if changed:
                 post_seq = win32clipboard.GetClipboardSequenceNumber()
                 ours = post_seq
                 if not ok and pre_seq is not None and post_seq != pre_seq:
                     partial_ours = post_seq
-            try:
-                win32clipboard.CloseClipboard()
-            except Exception:
-                pass
 
     def schedule_retry(reason_default="locked"):
         ev = threading.Event()
@@ -473,6 +487,8 @@ def paste(text, should_continue=None, on_restore_failed=None):
         with pending_lock:
             cur_owner = (win32clipboard.GetClipboardData(_cf_paste_owner)
                          if win32clipboard.IsClipboardFormatAvailable(_cf_paste_owner) else None)
+            if isinstance(cur_owner, (bytes, bytearray)) and len(cur_owner) >= len(owner_token):
+                cur_owner = bytes(cur_owner[:len(owner_token)])
             busy = cur_owner is not None and (cur_owner in pending or cur_owner in failed_restores)
         if busy:
             use_unicode_fallback = True
@@ -516,12 +532,14 @@ def paste(text, should_continue=None, on_restore_failed=None):
                         needs_restore = True
                         restore_reason = "locked"
     finally:
-        if installed:
-            ours = win32clipboard.GetClipboardSequenceNumber()
         try:
             win32clipboard.CloseClipboard()
         except Exception:
             pass
+        if installed:
+            ours = win32clipboard.GetClipboardSequenceNumber()
+        elif partial_ours is not None:
+            partial_ours = win32clipboard.GetClipboardSequenceNumber()
     if use_unicode_fallback:
         return _send_unicode_text(text, should_continue=should_continue)
     if not installed:
@@ -547,11 +565,13 @@ def paste(text, should_continue=None, on_restore_failed=None):
                     finally:
                         win32clipboard.CloseClipboard()
                 if not still_ours:
+                    log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
                     aborted_competing = True
                 else:
                     kb = keyboard.Controller()
                     with kb.pressed(keyboard.Key.ctrl):
                         if win32clipboard.GetClipboardSequenceNumber() != ours:
+                            log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
                             aborted_competing = True
                         else:
                             attempted = True

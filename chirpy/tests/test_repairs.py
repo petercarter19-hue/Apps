@@ -234,10 +234,12 @@ class FakeLight:
 class FakeClipboard:
     """In-memory fake Windows clipboard tracking sequence number, owner PID, open lock, and formats."""
 
-    def __init__(self, initial=None, owner_pid=100):
+    def __init__(self, initial=None, owner_pid=100, bump_on_close=False):
         self.data = dict(initial or {})
         self.seq = 1
         self.owner_pid = owner_pid
+        self.bump_on_close = bump_on_close
+        self._dirty = False
         self.is_open = False
         self.empty_calls = 0
         self.open_errors = []
@@ -256,6 +258,9 @@ class FakeClipboard:
 
     def close(self):
         self.is_open = False
+        if self.bump_on_close and self._dirty:
+            self.seq += 1
+        self._dirty = False
         if self.on_close is not None:
             cb = self.on_close
             self.on_close = None
@@ -265,6 +270,7 @@ class FakeClipboard:
         assert self.is_open, "EmptyClipboard called while clipboard not open"
         self.empty_calls += 1
         self.data.clear()
+        self._dirty = True
         self.seq += 1
 
     def enum(self, fmt):
@@ -289,6 +295,7 @@ class FakeClipboard:
         if fmt in self.fail_formats_on_set:
             raise OSError(f"set failed for {fmt}")
         self.data[fmt] = val
+        self._dirty = True
         self.seq += 1
 
     def set_text(self, text, fmt=13):
@@ -1006,12 +1013,13 @@ def test_r2_unicode_fallback_stops_on_changed_browser_field_sharing_same_hwnd_an
         else:
             browser["field_b_doc"] += chunk
         # After Chunk 1 lands in search-box, focus shifts inside the SAME Chrome page & native focus HWND:
-        browser["probe"] = {
-            "field_id": ("uia", "compose-box"),
-            "selection_state": ("none", "0:0:other"),
-            "is_password": False,
-            "is_read_only": False,
-        }
+        if len(so_far) >= 8:
+            browser["probe"] = {
+                "field_id": ("uia", "compose-box"),
+                "selection_state": ("none", "0:0:other"),
+                "is_password": False,
+                "is_read_only": False,
+            }
 
     si = wire_fake_send_input(monkeypatch, on_batch=on_batch)
     full_text = "FirstParSecondPartThirdPart"
@@ -1065,7 +1073,8 @@ def test_r2_unicode_fallback_stops_truthfully_when_field_becomes_uncertain_midst
     _wire_window_probe_env(monkeypatch, lambda: browser, probes)
 
     def become_uncertain_after_chunk1(chunk, so_far):
-        browser["probe"] = dict(uncertain_probe)
+        if len(so_far) >= 8:
+            browser["probe"] = dict(uncertain_probe)
 
     si = wire_fake_send_input(monkeypatch, on_batch=become_uncertain_after_chunk1)
     dest = tool._front_window()
@@ -1106,8 +1115,9 @@ def test_r2_unicode_fallback_refuses_untrusted_initial_target_and_stops_on_windo
     )
 
     def switch_after_first_chunk(chunk, so_far):
-        state["hwnd"] = 99
-        state["title"] = "Bank - Chrome"
+        if len(so_far) >= 8:
+            state["hwnd"] = 99
+            state["title"] = "Bank - Chrome"
 
     si2 = wire_fake_send_input(monkeypatch, on_batch=switch_after_first_chunk)
     tool.cards.clear()
@@ -1616,7 +1626,13 @@ def test_c4_iss_and_uninstall_ps1_meet_strict_inventory_and_redirect_rules():
     ps_text = UNINSTALL_PS1_PATH.read_text(encoding="utf-8")
 
     # chirpy.iss checks:
+    assert "UninstallLogMode=overwrite" in iss_text.split("[Files]")[0], (
+        "Upgrading 1.1.0 -> 1.1.1 must overwrite old unins000.dat rather than inheriting old [UninstallDelete] rules"
+    )
     assert "[UninstallDelete]" not in iss_text, "Broad [UninstallDelete] folders/wildcards must be removed"
+    readme_path = BASE_DIR / "README.md"
+    if readme_path.is_file():
+        assert "before copying the rest" not in readme_path.read_text(encoding="utf-8")
     assert "filesandordirs" not in iss_text
     assert "DelTree(" not in iss_text
     assert "DeleteMatching(" not in iss_text
@@ -1875,3 +1891,114 @@ def test_c4_real_uninstall_ps1_keeps_retry_usable_when_final_file_is_locked(tmp_
     for self_file in (".chirpy-owned.tsv", "Uninstall Chirpy.cmd", "uninstall.ps1", ".voicetool-light-from-daily"):
         assert not (app_dir / self_file).exists(), f"{self_file} should be cleaned on retry"
     assert (app_dir / "my-personal-notes.txt").exists()
+
+
+def test_win11_close_clipboard_seq_bump_pastes_restores_and_aborts_on_compete(monkeypatch, caplog):
+    # Case 1: Windows 11 CloseClipboard() commits formats and bumps GetClipboardSequenceNumber().
+    # Ordinary paste must still send Ctrl+V, restore the user's prior clipboard, and leave no temporary text behind.
+    cb = FakeClipboard({13: "User prior clip"}, bump_on_close=True)
+    wire_fake_clipboard(monkeypatch, cb)
+    tapped = []
+
+    class FakeKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(self_ctx):
+                    return self_ctx
+
+                def __exit__(self_ctx, *exc):
+                    return False
+
+            return _Ctx()
+
+        def tap(self, k):
+            tapped.append(k)
+
+    real_sleep = time.sleep
+    monkeypatch.setattr(vt.keyboard, "Controller", FakeKb)
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.005, 0.005))
+    monkeypatch.setattr(vt.time, "sleep", lambda s: real_sleep(0.001) if s < 0.1 else None)
+
+    res = vt.paste("Ordinary dictation.")
+    assert res is True
+    assert tapped == ["v"]
+    assert cb.data == {13: "User prior clip"}
+
+    # Case 2: Under bump_on_close=True, partial restore retry must still recognize our partial_ours after CloseClipboard().
+    cb_retry = FakeClipboard({13: "Orig", 0xC099: b"aux"}, bump_on_close=True)
+    wire_fake_clipboard(monkeypatch, cb_retry)
+    tapped_retry = []
+
+    class RetryKb(FakeKb):
+        def tap(self, k):
+            tapped_retry.append(k)
+            cb_retry.fail_formats_on_set = {0xC099}
+
+    monkeypatch.setattr(vt.keyboard, "Controller", RetryKb)
+    warnings = []
+    res_retry = vt.paste("Retry dictation.", on_restore_failed=lambda r: warnings.append(r))
+    # Even if fail_formats_on_set clears before the 2nd retry delay, retry must succeed when partial_ours matched post-close seq!
+    cb_retry.fail_formats_on_set.clear()
+    assert res_retry == "restore_pending"
+    assert tapped_retry == ["v"]
+    assert vt.wait_pending_restores(timeout=1.0) is True
+    assert warnings == []
+    assert cb_retry.data == {13: "Orig", 0xC099: b"aux"}
+
+    # Case 3: A competing external copy landing INSIDE CloseClipboard() MUST still abort Ctrl+V, log a warning,
+    # preserve the competing copy, and never overwrite it.
+    cb_compete = FakeClipboard({13: "User prior clip"}, bump_on_close=True)
+    wire_fake_clipboard(monkeypatch, cb_compete)
+    tapped_compete = []
+
+    class CompeteKb(FakeKb):
+        def tap(self, k):
+            tapped_compete.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", CompeteKb)
+    cb_compete.on_close = lambda: cb_compete.external_copy("Competed during CloseClipboard", pid=999)
+    monkeypatch.setattr(vt.log, "disabled", False)
+    with caplog.at_level("WARNING", logger=vt.log.name):
+        res_compete = vt.paste("Should abort cleanly.")
+    assert res_compete == "clipboard_unchanged"
+    assert tapped_compete == []
+    assert cb_compete.data == {13: "Competed during CloseClipboard"}
+    assert any("paste aborted" in rec.getMessage().lower() for rec in caplog.records)
+
+
+def test_unicode_fallback_sends_single_char_per_sendinput_with_interkey_delay(monkeypatch):
+    # CF_BITMAP triggers Unicode fallback typing without touching the clipboard.
+    cb = FakeClipboard({2: 987654})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool = make_tool(monkeypatch)
+    probes = []
+    editor = {
+        "hwnd": 10,
+        "app_path": "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad\\Notepad.exe",
+        "title": "Untitled - Notepad",
+        "focus": 20,
+        "pid": 100,
+        "probe": {
+            "field_id": ("uia", "TextBox"),
+            "selection_state": ("none", "0:0:start"),
+            "is_password": False,
+            "is_read_only": False,
+        },
+    }
+    _wire_window_probe_env(monkeypatch, lambda: editor, probes)
+    si = wire_fake_send_input(monkeypatch)
+    sleeps = []
+    monkeypatch.setattr(vt.time, "sleep", lambda s: sleeps.append(s))
+
+    sample = "Today, hello world!\nEmoji 🚀 end"
+    dest = tool._front_window()
+    ok, card_info = tool._deliver_now_result(sample, 10, "dictation", dest=dest)
+    assert ok is True and card_info is None
+    assert si.text() == sample
+    assert len(si.calls) == len(sample), "Must emit one character per SendInput call instead of 32-event chunk dumps"
+    assert max(si.calls) <= 4
+    # First 6 BMP characters ("Today,") must use 2 events (down + up) per SendInput call:
+    assert si.calls[:6] == [2, 2, 2, 2, 2, 2]
+    assert len(sleeps) >= len(sample) - 1
+    assert all(s > 0 for s in sleeps)
+    assert cb.empty_calls == 0
