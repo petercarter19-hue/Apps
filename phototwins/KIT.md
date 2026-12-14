@@ -29,7 +29,7 @@ Your computer probably holds the same photo several times: once from the phone, 
 - **It's careful about whose photo is whose.** Two photos only count as "the same photo" when their pictures match *and* their hidden photo info (when it was taken, and on which phone or camera) agrees. A friend's shot of the same birthday cake is never treated as a copy of yours.
 - **Big pictures, side by side,** with the size, width × height, date taken, folder and file name under each one. Click a picture to see it full size.
 - **The best copy is starred** as the keeper: the biggest picture first, then the original over a copy, then the one with its date and place info, then the oldest. One click moves the star.
-- **Safe clearing out:** nothing goes without your click; every group keeps at least one photo; removed photos go to the Recycle Bin, and the Undo list puts them back exactly where they were in the app. Copies in shared folders are always kept, and it warns you before touching OneDrive or Google Drive.
+- **Safe clearing out:** nothing goes without your click; every group keeps at least one photo; removed photos go to the Recycle Bin, and the Undo list puts them back exactly where they were in the app. When PhotoTwins recognizes shared copies in a group, it keeps at least one. It skips the others unless you explicitly choose to remove them in the shared-folder warning, and warns you before touching OneDrive or Google Drive.
 - **A headline that tells you what it's worth:** "10 duplicates found. You can free 5.7 MB." That's our small made-up library; on a real one it's often many gigabytes.
 - **Fast the second time:** it remembers every photo's fingerprint and small picture, so the next scan only looks at what changed, and the groups appear instantly.
 - **A polished look** that follows Windows' light or dark setting, and one file you double-click, in your Start menu.
@@ -120,7 +120,7 @@ WHAT I SEE
 CLEARING OUT
 - Nothing is removed without my click. "Remove the others" works on one group. "Remove all exact copies" and "Remove all same-photo copies" first show a summary (how many photos, how many GB) and ask me to confirm; "Remove all same-photo copies" skips groups with missing date info. Look-alikes are never removed in bulk, only one group at a time.
 - Every group always keeps at least one photo. The app refuses to remove the last copy.
-- Shared folders (ones shared with family or anyone else, on this PC or in OneDrive or Google Drive): the copy in the shared folder is always the keeper, and removing anything from a shared folder needs a second, clearly worded confirm.
+- Shared folders (ones shared with family or anyone else, on this PC or in OneDrive or Google Drive): when PhotoTwins recognizes shared copies in a group, it keeps at least one. It skips the others unless you explicitly choose to remove them in the shared-folder warning.
 - Removed photos go to the Recycle Bin, never deleted for good. Before a removal, add up everything it will send to each drive's Recycle Bin: if it wouldn't all fit (Windows quietly empties the oldest items when the bin overflows), send the rest to the "Duplicates to delete" folder instead, or ask me to empty the bin first.
 - Where there's no Recycle Bin (USB sticks, memory cards, network drives), move them to a "Duplicates to delete" folder on that drive instead.
 - Just before each photo moves, check again that its keeper is still there and unchanged, and that the photo itself hasn't changed. Skip and list any that fail.
@@ -232,7 +232,7 @@ Always tell the AI what you did and what you saw, and ask it to read the log. It
 - **Try one folder first.** Check a few groups, remove a few photos and try Undo before you run it on everything.
 - **Removed means Recycle Bin, not gone.** Keep the bin until you're sure. Emptying it is what really deletes them, and Undo can't bring them back after that.
 - **Keep a backup of your photos.** A duplicate finder is careful, but a backup is the only real safety net. Back up before any big clean-up.
-- **Shared and cloud folders affect other people and devices.** The app keeps shared-folder copies and warns before touching OneDrive or Google Drive. Read those warnings.
+- **Shared and cloud folders affect other people and devices.** When PhotoTwins recognizes shared copies in a group, it keeps at least one. It skips the others unless you explicitly choose to remove them in the shared-folder warning, and warns before touching OneDrive or Google Drive. Read those warnings.
 - **Check groups with no date info by eye.** If the app says some photos have no date info, make sure they really are the same photo before removing.
 - **Tests use test photos, never yours.** The message tells the AI to make its own test photos in a test folder.
 - **Nothing leaves your computer.** The app never uploads or sends anything.

@@ -18,7 +18,7 @@
                     <TextBlock Text="{Binding StatusText}" Visibility="{Binding StatusVisibility}" TextWrapping="Wrap" FontSize="12" Margin="0,2,0,0"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Margin="0,0,16,0">
-                    <TextBlock Text="{Binding WhereText}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding WhereText}" Visibility="{Binding WhereVisibility}" TextWrapping="Wrap"/>
                     <TextBlock Text="{Binding SizeText}" FontSize="12" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
                 </StackPanel>
                 <Button Grid.Column="2" Content="Put back" Command="{Binding PutBackCommand}" Visibility="{Binding ButtonVisibility}"
@@ -37,8 +37,16 @@
                         <Button Grid.Column="1" Content="Put back all" Command="{Binding PutBackAllCommand}" Visibility="{Binding PutBackAllVisibility}" Padding="14,6"/>
                     </Grid>
                     <ItemsControl ItemsSource="{Binding Rows}" ItemTemplate="{StaticResource RowTemplate}" Focusable="False"/>
-                    <TextBlock Text="{Binding MoreText}" Visibility="{Binding MoreVisibility}" TextWrapping="Wrap" Margin="0,4,0,0"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                    <Grid Visibility="{Binding MoreVisibility}" Margin="0,4,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="{Binding MoreText}" TextWrapping="Wrap" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <Button Grid.Column="1" Content="Show more" Command="{Binding ShowMoreCommand}" Style="{DynamicResource LinkButton}"
+                                Margin="12,0,0,0" VerticalAlignment="Center"/>
+                    </Grid>
                 </StackPanel>
             </ContentControl>
         </DataTemplate>
@@ -52,10 +60,14 @@
         </Grid.RowDefinitions>
         <TextBlock x:Name="IntroText" Grid.Row="0" TextWrapping="Wrap" Margin="0,0,0,10"
                    Text="Every photo PhotoTwins has removed is listed here, newest first. Put back returns a photo to the folder it came from, exactly as it was. Nothing is ever deleted for good."/>
-        <ContentControl Grid.Row="1" Style="{DynamicResource GlassCard}" Visibility="{Binding MessageVisibility}" Margin="0,0,0,12" Padding="14,12">
-            <TextBlock x:Name="MessageText" Text="{Binding Message}" TextWrapping="Wrap"/>
+        <ContentControl x:Name="MessageCard" Grid.Row="1" Style="{DynamicResource GlassCard}" Visibility="{Binding MessageVisibility}"
+                        Margin="0,0,0,12" Padding="14,12" MaxHeight="120">
+            <ScrollViewer x:Name="MessageScroller" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          Padding="0,0,6,0" Focusable="False" ScrollChanged="OnMessageScrollChanged">
+                <TextBlock x:Name="MessageText" Text="{Binding Message}" TextWrapping="Wrap"/>
+            </ScrollViewer>
         </ContentControl>
-        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="0,0,10,0">
+        <ScrollViewer x:Name="ActionsScroller" Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="0,0,10,0">
             <Grid Margin="2,0,4,0">
                 <ItemsControl x:Name="ActionsList" ItemsSource="{Binding Actions}" ItemTemplate="{StaticResource ActionTemplate}" Focusable="False"/>
                 <TextBlock x:Name="EmptyText" Text="Nothing has been removed yet." Visibility="{Binding EmptyVisibility}" FontSize="15"

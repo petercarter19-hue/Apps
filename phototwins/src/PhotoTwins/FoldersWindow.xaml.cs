@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Controls;
 using Microsoft.Win32;
 using PhotoTwins.Core.Matching;
 using PhotoTwins.Core.Settings;
@@ -8,6 +9,8 @@ namespace PhotoTwins;
 public partial class FoldersWindow : Window
 {
     private readonly FolderList _folders;
+    internal WindowClampAdapter FitAdapter { get; }
+    internal ScrollViewer ViewportScrollerControl => ViewportScroller;
 
     /// <summary>True if the list of folders to scan changed (the screen then clears its results).</summary>
     public bool Changed { get; private set; }
@@ -19,6 +22,7 @@ public partial class FoldersWindow : Window
         _folders = folders;
         InitializeComponent();
         Glass.Apply(this);
+        FitAdapter = new WindowClampAdapter(this, WindowFitSpecs.Folders, ViewportScroller, ContentRoot);
         Refresh();
         _loading = true;
         LookAlikesCheck.IsChecked = _folders.LookAlikesOn;
@@ -28,6 +32,9 @@ public partial class FoldersWindow : Window
         StrictnessPanel.IsEnabled = _folders.LookAlikesOn;
         _loading = false;
     }
+
+    internal void ApplyWorkAreaForTest(Rect workArea, double? windowWidth = null, double? windowHeight = null) =>
+        FitAdapter.ApplyWorkAreaForTest(workArea, windowWidth, windowHeight);
 
     private Strictness ChosenStrictness => StrictStrict.IsChecked == true ? Strictness.Strict : StrictLoose.IsChecked == true ? Strictness.Loose : Strictness.Normal;
 

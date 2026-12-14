@@ -227,7 +227,10 @@ public class Step4Tests
         Assert.Equal(7, BitConverter.ToUInt16(bytes, 4));      // 16, 24, 32, 48, 64, 128 and 256 pixels
         Assert.Contains("<ApplicationIcon>photostwins.ico</ApplicationIcon>", File.ReadAllText(Path.Combine(root, "src", "PhotoTwins", "PhotoTwins.csproj")));
         // the built program carries it: Windows can extract a picture from the exe
-        var exe = Path.Combine(root, "src", "PhotoTwins", "bin", "Debug", "net10.0-windows", "PhotoTwins.exe");
+        var outputExe = Path.Combine(AppContext.BaseDirectory, "PhotoTwins.exe");
+        var exe = File.Exists(outputExe)
+            ? outputExe
+            : Path.Combine(root, "src", "PhotoTwins", "bin", "Debug", "net10.0-windows", "PhotoTwins.exe");
         using var icon = System.Drawing.Icon.ExtractAssociatedIcon(exe)!;
         Assert.True(icon.Width >= 16);
     }

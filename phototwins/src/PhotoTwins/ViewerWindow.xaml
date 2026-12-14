@@ -4,5 +4,10 @@
         xmlns:local="clr-namespace:PhotoTwins"
         Title="PhotoTwins · full size" Width="1180" Height="860" MinWidth="640" MinHeight="460"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
-    <local:ViewerView x:Name="View"/>
+    <ScrollViewer x:Name="ViewportScroller"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Disabled"
+                  Focusable="False">
+        <local:ViewerView x:Name="View"/>
+    </ScrollViewer>
 </Window>

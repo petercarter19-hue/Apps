@@ -36,7 +36,7 @@ About 470 tests. They only ever use photos they make themselves under `test-work
 ## Rules
 
 - **The person's photos are precious.** Never remove, move, rename or change a real photo while building or testing. Tests use only made-up photos in `test-work\`.
-- **Removal is always: the person's click, a safety check, the Recycle Bin (or the "Duplicates to delete" folder), and Undo.** Every group keeps at least one photo. Shared-folder copies stay. Look-alikes are never removed in bulk. Keep all of that when you change anything.
+- **Removal is always: the person's click, a safety check, the Recycle Bin (or the "Duplicates to delete" folder), and Undo.** Every group keeps at least one photo. When PhotoTwins recognizes shared copies in a group, it keeps at least one. It skips the others unless you explicitly choose to remove them in the shared-folder warning. Look-alikes are never removed in bulk. Keep all of that when you change anything.
 - **Hands off the person's screen.** Tests never move the mouse, press keys, or take pictures of the real screen. Use the app's own off-screen pictures instead.
 - **Build new versions in a separate folder.** `tools\install.ps1` does this; swap in only when the tests pass.
 - **Never fail silently.** Problems go on screen and into `%LocalAppData%\PhotoTwins\logs`.

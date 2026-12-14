@@ -9,12 +9,17 @@
     <RootNamespace>PhotoTwins</RootNamespace>
     <AssemblyName>PhotoTwins</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.0.0</Version>
+    <Version>1.0.1</Version>
     <ApplicationIcon>photostwins.ico</ApplicationIcon>
     <Product>PhotoTwins</Product>
+    <Company>Pete Carter</Company>
+    <Copyright>Copyright (c) 2026 Pete Carter</Copyright>
     <Description>Finds duplicate photos and helps clear out the extra copies safely</Description>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <NoWarn>$(NoWarn);WPF0001</NoWarn>
+    <!-- No debug symbols or local folder paths inside the published exe -->
+    <DebugType>none</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
   </PropertyGroup>
 
   <ItemGroup>

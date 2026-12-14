@@ -34,10 +34,18 @@ public sealed class TestWorkspace : IDisposable
     private PhotoCache? _cache;
     public PhotoCache Cache => _cache ??= new PhotoCache(Paths.CacheFile, Log);
 
+    private static string ThisFile([System.Runtime.CompilerServices.CallerFilePath] string path = "") => path;
+
     public static string TestWorkRoot()
     {
-        var dir = new DirectoryInfo(AppContext.BaseDirectory);
-        while (dir != null && !File.Exists(Path.Combine(dir.FullName, "PhotoTwins.sln"))) dir = dir.Parent;
+        static DirectoryInfo? FindSln(string start)
+        {
+            if (string.IsNullOrWhiteSpace(start)) return null;
+            for (var d = new DirectoryInfo(start); d != null; d = d.Parent)
+                if (File.Exists(Path.Combine(d.FullName, "PhotoTwins.sln"))) return d;
+            return null;
+        }
+        var dir = FindSln(AppContext.BaseDirectory) ?? FindSln(Path.GetDirectoryName(ThisFile()) ?? "");
         if (dir == null) throw new InvalidOperationException("Cannot find the PhotoTwins folder from the test location.");
         return Path.Combine(dir.FullName, "test-work");
     }

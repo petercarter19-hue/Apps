@@ -6,7 +6,7 @@ A free Windows app that finds the same photo saved more than once on your comput
 
 **Needs:** Windows 10 or 11 (64-bit). Free, no account, no network connections.
 
-**[Download PhotoTwins 1.0.0](https://github.com/petercarter19-hue/Apps/releases/tag/phototwins-v1.0.0)**: `PhotoTwins.exe` on the PhotoTwins 1.0.0 release. It isn't code-signed, so Windows shows "Windows protected your PC": click **More info**, then **Run anyway**.
+**[Download PhotoTwins 1.0.1](https://github.com/petercarter19-hue/Apps/releases/tag/phototwins-v1.0.1)**: `PhotoTwins.exe` on the PhotoTwins 1.0.1 release. It isn't code-signed, so Windows shows "Windows protected your PC": click **More info**, then **Run anyway**.
 
 **Getting started:** double-click `PhotoTwins.exe` and start a scan. It begins with your Pictures folder; add or remove folders under **Settings**. Nothing is removed without your click, and removed photos go to the Recycle Bin. See [Using it](#using-it) below.
 
@@ -38,6 +38,7 @@ It takes about two hours, mostly waiting. You need a Windows PC and an AI app th
 | [tests/](tests/) | The 468 tests our copy passed, all on made-up photos |
 | [tools/](tools/) | The installer that builds, checks and swaps in the one-file app |
 | [AGENTS.md](AGENTS.md) | Notes your AI app reads to build and test the finished code (Codex reads it automatically; `CLAUDE.md` and `GEMINI.md` point other apps to it) |
+| [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) | Licenses and attribution notices for the open-source libraries PhotoTwins uses |
 
 Every lesson from our own build is already a line in the kickoff message. That includes what two independent safety reviews found before we used it on real photos, and what a final outside review found before we shared it. So your first try should go more smoothly than ours did.
 
@@ -57,7 +58,7 @@ powershell -ExecutionPolicy Bypass -File tools\install.ps1
 
 It builds the app, checks it, puts it at `app\PhotoTwins.exe` and adds **PhotoTwins** to your Start menu. Because you built it on your own PC, Windows opens it without any warning.
 
-**Just want to try ours?** The ready-made `PhotoTwins.exe` is on the [PhotoTwins 1.0.0 release](https://github.com/petercarter19-hue/Apps/releases/tag/phototwins-v1.0.0) (see [Download](#download) above).
+**Just want to try ours?** The ready-made `PhotoTwins.exe` is on the [PhotoTwins 1.0.1 release](https://github.com/petercarter19-hue/Apps/releases/tag/phototwins-v1.0.1) (see [Download](#download) above).
 
 ## Using it
 
@@ -68,7 +69,7 @@ It builds the app, checks it, puts it at `app\PhotoTwins.exe` and adds **PhotoTw
 - **Undo…** lists everything removed. **Put back** returns a photo to its folder and to the same spot in the app.
 - **Click a picture** to see it full size, with **Previous** and **Next**.
 
-**What keeps your photos safe:** nothing is removed without your click; every group keeps at least one photo; removed photos go to the Recycle Bin (or a "Duplicates to delete" folder on drives without one); copies in shared folders are always kept; it warns before touching OneDrive or Google Drive; it skips online-only cloud files; and it never changes, moves or renames the photo you keep.
+**What keeps your photos safe:** nothing is removed without your click; every group keeps at least one photo; removed photos go to the Recycle Bin (or a "Duplicates to delete" folder on drives without one); when PhotoTwins recognizes shared copies in a group, it keeps at least one and skips the others unless you explicitly choose to remove them in the shared-folder warning; it warns before touching OneDrive or Google Drive; it skips online-only cloud files; and it never changes, moves or renames the photo you keep.
 
 **Privacy:** it reads your photos only on your own computer, makes no network connections, and collects nothing. Its settings, remembered fingerprints and pictures, Undo list and log live in `%LocalAppData%\PhotoTwins`.
 
@@ -87,4 +88,4 @@ C# / .NET 10 WPF, Windows 10 or 11 (64-bit). Photos are read with [Magick.NET](h
 
 ## License
 
-[MIT](../LICENSE): use it, change it, share it.
+[MIT](../LICENSE): use it, change it, share it. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) for the libraries PhotoTwins bundles.

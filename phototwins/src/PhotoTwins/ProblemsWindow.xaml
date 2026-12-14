@@ -3,7 +3,11 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="What PhotoTwins couldn't read or left out" Width="860" Height="620" MinWidth="560" MinHeight="360"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
-    <Grid Margin="20" TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
+    <ScrollViewer x:Name="ViewportScroller"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Disabled"
+                  Focusable="False">
+        <Grid x:Name="ContentRoot" Margin="20" TextElement.Foreground="{DynamicResource TextFillColorPrimaryBrush}">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto"/>
             <RowDefinition Height="*"/>
@@ -42,5 +46,6 @@
             <Button x:Name="OpenLogButton" Content="Show the log" Padding="14,7" Margin="0,0,8,0" Click="OnOpenLog"/>
             <Button x:Name="CloseButton" Content="Close" Padding="18,7" IsDefault="True" Click="OnClose"/>
         </StackPanel>
-    </Grid>
+        </Grid>
+    </ScrollViewer>
 </Window>
