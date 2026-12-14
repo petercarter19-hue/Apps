@@ -60,6 +60,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(corrections, "PENDING", tmp_path / "corrections_pending.json")
     monkeypatch.setattr(corrections, "USUAL", tmp_path / "usual_words.json")
     monkeypatch.setattr(corrections, "_cache", {"mtime": None, "pairs": [], "rules": []})
+    monkeypatch.setattr(vt.usual_words, "_cache", {})
     monkeypatch.setattr(vt, "beep", lambda *a: None)
     monkeypatch.setattr(vt, "paste", lambda text: PASTED.append(text))
     monkeypatch.setattr(vt.win32api, "keybd_event", lambda *a: None)

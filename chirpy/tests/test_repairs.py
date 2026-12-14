@@ -3972,3 +3972,96 @@ def test_rc5_4_r3b_crlf_multiline_uia_and_long_selection(monkeypatch):
     ok, info = tool._deliver_now_result(payload, 600, "dictation", dest=dest)
     assert ok is True and info is None, f"CRLF multiline Unicode delivery failed: {info}"
     assert si.text() == payload
+
+
+def test_rc6_1_stop_chirpy_cmd_survives_real_cmd_batch_parsing_and_ast(tmp_path):
+    raw_bytes = (APP_DIR / "Stop Chirpy.cmd").read_bytes()
+    assert b"\r\r\n" not in raw_bytes, "CRCRLF detected in Stop Chirpy.cmd"
+    text = raw_bytes.decode("utf-8")
+    assert len(text) < 6000, f"Stop Chirpy.cmd unexpectedly long: {len(text)}"
+    m = re.search(r'-Command\s+"(.+?)"\s*\r?\nif errorlevel', text, re.DOTALL)
+    assert m, "PowerShell -Command block missing in Stop Chirpy.cmd"
+    cmd_body = m.group(1)
+    assert "%" not in cmd_body, "PowerShell -Command inside .cmd must contain zero '%' (use -band 1, never %)"
+
+    # Exercise real cmd.exe batch parsing by routing the executable token to Python (captures argv cleanly; never invokes Stop-Process/Cim).
+    capture_py = tmp_path / "cap_args.py"
+    captured_out = tmp_path / "captured.json"
+    capture_py.write_text(
+        f"import json, pathlib, sys; pathlib.Path(r'{captured_out}').write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    probe_dir = tmp_path / "Dir & (Test) [1]"
+    probe_dir.mkdir()
+    probe_cmd = probe_dir / "Stop Chirpy.cmd"
+    rewritten = re.sub(
+        r'"%SystemRoot%\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe"',
+        lambda _m: f'"{sys.executable}" "{capture_py}"',
+        text,
+        count=1,
+    )
+    assert rewritten != text
+    probe_cmd.write_bytes(rewritten.encode("utf-8"))
+
+    cmd_res = subprocess.run(["cmd.exe", "/d", "/c", "call", str(probe_cmd)], capture_output=True, text=True)
+    assert cmd_res.returncode == 0, cmd_res.stdout + cmd_res.stderr
+    argv = json.loads(captured_out.read_text(encoding="utf-8"))
+    assert "-Command" in argv, argv
+    ps_script = argv[argv.index("-Command") + 1]
+    assert "-NonInteractive" in argv
+    assert "($bs -band 1)" in ps_script and "[char]::IsWhiteSpace($c)" in ps_script
+
+    ast_script = tmp_path / "parse_ast.ps1"
+    payload_ps = tmp_path / "received.ps1"
+    payload_ps.write_text(ps_script, encoding="utf-8")
+    ast_script.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null
+$errs = $null
+[void][System.Management.Automation.Language.Parser]::ParseFile('{str(payload_ps).replace("'", "''")}', [ref]$tokens, [ref]$errs)
+if ($errs.Count -ne 0) {{
+    $errs | ForEach-Object {{ Write-Error $_.ToString() }}
+    exit 1
+}}
+Write-Output 'AST_OK'
+""",
+        encoding="utf-8",
+    )
+    ps_res = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(ast_script)],
+        capture_output=True, text=True,
+    )
+    assert ps_res.returncode == 0 and "AST_OK" in ps_res.stdout, ps_res.stdout + ps_res.stderr
+
+
+def test_rc6_2_usual_words_cache_reflects_updates_with_unchanged_mtime_and_size(tmp_path, monkeypatch):
+    import usual_words
+
+    usual_path = tmp_path / "usual_words.json"
+    hist_path = tmp_path / "history.jsonl"
+    monkeypatch.setattr(usual_words, "_cache", {})
+
+    real_stat = os.stat
+    fixed_ns = 1_700_000_000_000_000_000
+
+    def coarse_stat(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        if Path(path) == usual_path:
+            # Simulate coarse NTFS tick (~15.6ms) and no inode change on fast sequential writes:
+            return os.stat_result((st.st_mode, 0, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size, fixed_ns, fixed_ns, fixed_ns))
+        return st
+
+    monkeypatch.setattr(usual_words.os, "stat", coarse_stat)
+
+    phrase = "Restart the kubernetes cluster."
+    for _ in range(3):
+        hist_path.open("a", encoding="utf-8").write(json.dumps({"text": phrase}) + "\n")
+        # Trigger _load cache population before write (just like voicetool._dictate does via apply -> count_dictation!)
+        usual_words.apply(usual_path, phrase, after=3, on=True)
+        assert usual_words.count_dictation(usual_path, phrase, history=hist_path, on=True, changed=False) is True
+
+    fixed, count = usual_words.apply(usual_path, "Restart the kubernetis cluster.", after=3, on=True)
+    assert count == 1 and fixed == "Restart the kubernetes cluster.", (
+        f"Stale usual_words cache missed same-mtime/same-size update: {fixed!r} (count={count})"
+    )
