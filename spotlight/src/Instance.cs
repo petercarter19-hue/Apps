@@ -48,13 +48,50 @@ internal static class Instance
     /// <summary>Held by the area-picker sheet for as long as it is on screen, so the installer can tell it is still running.</summary>
     public static string PickerMutexName => "Spotlight.Picker.v1" + Suffix;
     public static string SettingsLockName => "Spotlight.SettingsFile.v1" + Suffix;
+    /// <summary>Held briefly while backing up a damaged settings.json to settings.bad.json via settings.bad.json.tmp.</summary>
+    public static string BackupLockName => "Spotlight.SettingsBadLock.v1" + Suffix;
     /// <summary>Set by the settings window after it saves, so the tray copy re-reads settings.json at once.</summary>
     public static string ReloadEventName => "Spotlight.Reload.v1" + Suffix;
+    /// <summary>Signaled by the tray copy while capture-status.json is being published or could not be updated.</summary>
+    public static string CaptureStatusStaleEventName => "Spotlight.CaptureStatusStale.v1" + Suffix;
     public static string SettingsTitle => TestNs == null ? "Spotlight settings" : $"Spotlight settings [{TestNs}]";
     public static string TrayTitle => TestNs == null ? "Spotlight tray" : $"Spotlight tray [{TestNs}]";
     public static string EntryName => TestNs == null ? "Spotlight" : "Spotlight-test-" + TestNs;
 
-    public static string StateDir => TestNs == null
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Spotlight")
-        : TestDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Spotlight-test-" + TestNs);
+    internal static Func<string> LocalAppDataPath { get; set; } = () => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    internal static string? TestDirOverride { get; set; }
+    internal static bool IgnoreEnvTestDirForTests { get; set; }
+
+    private static string? TryFullDir(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return null;
+        try
+        {
+            string full = Path.GetFullPath(path);
+            return Path.IsPathFullyQualified(full) ? full : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static string? TryResolveStateDir(string? testNs, string? testDir, string? localAppData)
+    {
+        if (!string.IsNullOrEmpty(testNs))
+        {
+            if (!NsPattern.IsMatch(testNs)) return null;
+            if (testDir is not null)
+                return TryFullDir(testDir);
+            return TryFullDir(localAppData) is { } baseDir ? Path.Combine(baseDir, "Spotlight-test-" + testNs) : null;
+        }
+        return TryFullDir(localAppData) is { } prodBase ? Path.Combine(prodBase, "Spotlight") : null;
+    }
+
+    public static string? TryStateDir =>
+        TryResolveStateDir(TestNs, TestDirOverride ?? (IgnoreEnvTestDirForTests ? null : TestDir), LocalAppDataPath());
+
+    public static bool HasValidStateDir => TryStateDir is not null;
+
+    public static string StateDir => TryStateDir ?? "";
 }

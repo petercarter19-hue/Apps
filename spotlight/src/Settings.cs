@@ -64,8 +64,53 @@ internal sealed class Settings
         return new EngineOptions(Strengths.Clamp(DimPercent), Tint, SoftEdge, OneScreenOnly, HideFromCapture, skip, AreaMode ? AreaBox : null, LightNotifications, KeepShellBright);
     }
 
-    public static string Dir => Instance.StateDir;
-    internal static string FilePath => Path.Combine(Dir, "settings.json");
+    internal sealed record StoragePaths(string Dir)
+    {
+        public string SettingsFile { get; } = Path.Combine(Dir, "settings.json");
+        public string SettingsTmpFile { get; } = Path.Combine(Dir, "settings.json.tmp");
+        public string BadFile { get; } = Path.Combine(Dir, "settings.bad.json");
+        public string BadTmpFile { get; } = Path.Combine(Dir, "settings.bad.json.tmp");
+        public string CaptureStatusFile { get; } = Path.Combine(Dir, "capture-status.json");
+        public string StartupFile { get; } = Path.Combine(Dir, "startup-entry.txt");
+        public string LogFile { get; } = Path.Combine(Dir, "log.txt");
+
+        public static StoragePaths? TryResolve()
+        {
+            if (Instance.TryStateDir is not { Length: > 0 } dir) return null;
+            try
+            {
+                if (!Path.IsPathFullyQualified(dir)) return null;
+                string fullDir = Path.GetFullPath(dir);
+                return Path.IsPathFullyQualified(fullDir) ? new StoragePaths(fullDir) : null;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+    }
+
+    public static string Dir => StoragePaths.TryResolve()?.Dir ?? "";
+    internal static string FilePath => StoragePaths.TryResolve()?.SettingsFile ?? "";
+    internal static string CaptureStatusPath => StoragePaths.TryResolve()?.CaptureStatusFile ?? "";
+    internal static long FileStampTicks() => FileStampTicks(StoragePaths.TryResolve());
+
+    private static long FileStampTicks(StoragePaths? paths)
+    {
+        if (paths is null || !Path.IsPathFullyQualified(paths.SettingsFile)) return 0;
+        try { return File.Exists(paths.SettingsFile) ? File.GetLastWriteTimeUtc(paths.SettingsFile).Ticks : 0; }
+        catch { return 0; }
+    }
+
+    private static void TryDeleteOwnedFile(string path)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path) && File.Exists(path))
+                File.Delete(path);
+        }
+        catch { }
+    }
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     [JsonIgnore] public Hotkey ParsedHotkey => Spotlight.Hotkey.TryParse(Hotkey, out var h) ? h : Spotlight.Hotkey.Default;
@@ -84,15 +129,22 @@ internal sealed class Settings
     public static string? TakeProblem() { var p = _problem; _problem = null; return p; }
 
     private static string? _lastGoodJson;
-    internal static void ForgetLastGood() => _lastGoodJson = null; // for tests: act like a fresh start of the program
+    private static long _lastGoodStampTicks;
+    internal static Action? OnBeforeRecoveryLockForTests { get; set; }
+    internal static void ForgetLastGood() { _lastGoodJson = null; _lastGoodStampTicks = 0; } // for tests: act like a fresh start of the program
 
     /// <summary>Reads settings.json, looking again a few times if it is busy or half written. Null if it could not be read at all.</summary>
-    private static string? ReadFileText(out Exception? last)
+    private static string? ReadFileText(string settingsFile, out Exception? last)
     {
         string? text = null; last = null;
+        if (string.IsNullOrWhiteSpace(settingsFile) || !Path.IsPathFullyQualified(settingsFile))
+        {
+            last = new DirectoryNotFoundException("Local application data folder is unavailable.");
+            return null;
+        }
         for (int i = 0; i < 6 && text is null; i++)
         {
-            try { text = File.ReadAllText(FilePath); }
+            try { text = File.ReadAllText(settingsFile); }
             catch (IOException ex) { last = ex; Thread.Sleep(40); }
             catch (UnauthorizedAccessException ex) { last = ex; Thread.Sleep(40); }
         }
@@ -100,58 +152,196 @@ internal sealed class Settings
     }
 
     /// <summary>Turns the text of settings.json into settings: exact when it reads fine, tolerant (keeping every good field) when it is damaged.</summary>
-    private static Settings Parse(string text)
+    private static Settings Parse(StoragePaths paths, string text, out bool backupFailed, ref long stampTicks, ref bool usedFallback, bool holdsSettingsLock)
     {
-        try { var ok = Normalize(text); _lastGoodJson = text; return ok; }
-        catch (Exception ex) when (ex is JsonException or InvalidOperationException) { Thread.Sleep(60); text = ReadFileText(out _) ?? text; } // a damaged file, or one holding just "null" // maybe another copy was just mid-write
-        return NormalizeTolerant(text);
-    }
+        backupFailed = false;
+        try { var ok = Normalize(text); _lastGoodJson = text; _lastGoodStampTicks = stampTicks; return ok; }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+        {
+            // Maybe another copy was just mid-write; re-read once with a matching timestamp before falling back to tolerant recovery.
+            Thread.Sleep(60);
+            long retryStamp = FileStampTicks(paths);
+            if (ReadFileText(paths.SettingsFile, out _) is { } newer)
+            {
+                long afterRetry = FileStampTicks(paths);
+                if (afterRetry != retryStamp) newer = ReadFileText(paths.SettingsFile, out _) ?? newer;
+                text = newer;
+                stampTicks = FileStampTicks(paths);
+                try { var ok2 = Normalize(text); _lastGoodJson = text; _lastGoodStampTicks = stampTicks; return ok2; }
+                catch (Exception ex2) when (ex2 is JsonException or InvalidOperationException) { }
+            }
+        }
 
-    /// <summary>
-    /// "No settings.json" is only believed under the same lock edits use: another copy may be between two steps of a save. Seen again
-    /// under the lock, a missing file really is a first run and the usual choices are saved.
-    /// </summary>
-    private static Settings LoadOrCreateUnderLock()
-    {
+        if (holdsSettingsLock)
+            return NormalizeTolerant(text, out backupFailed, requireBackup: true, paths);
+
+        // Coordinate damaged-file recovery under SettingsLockName and revalidate FilePath before backing up,
+        // so a stale unlocked reader can never overwrite settings.bad.json with a later writer's repaired file.
+        OnBeforeRecoveryLockForTests?.Invoke();
         using var gate = new Mutex(false, Instance.SettingsLockName);
         bool held = false;
         try { held = gate.WaitOne(4000); }
         catch (AbandonedMutexException) { held = true; }
         try
         {
-            if (!held) return _lastGoodJson is { } g ? Normalize(g) : Unreadable();
-            if (File.Exists(FilePath))
+            if (!held)
             {
-                var text = ReadFileText(out _);
-                return text is not null ? Parse(text) : (_lastGoodJson is { } g2 ? Normalize(g2) : Unreadable());
+                usedFallback = true;
+                backupFailed = true;
+                if (_lastGoodJson is { } g) { stampTicks = _lastGoodStampTicks; return Normalize(g); }
+                stampTicks = 0;
+                return Unreadable();
             }
-            var fresh = new Settings { FirstRun = true };
-            fresh.Save();
-            return fresh;
+            if (!Path.IsPathFullyQualified(paths.SettingsFile))
+            {
+                usedFallback = true;
+                backupFailed = true;
+                stampTicks = 0;
+                return Unreadable();
+            }
+            if (!File.Exists(paths.SettingsFile))
+            {
+                var created = LoadOrCreateLocked(paths, out stampTicks, out usedFallback);
+                return created;
+            }
+            long sUnderLock = FileStampTicks(paths);
+            var freshText = ReadFileText(paths.SettingsFile, out _);
+            if (freshText is null)
+            {
+                usedFallback = true;
+                backupFailed = true;
+                if (_lastGoodJson is { } g2) { stampTicks = _lastGoodStampTicks; return Normalize(g2); }
+                stampTicks = 0;
+                return Unreadable();
+            }
+            stampTicks = sUnderLock;
+            try
+            {
+                var repaired = Normalize(freshText);
+                _lastGoodJson = freshText;
+                _lastGoodStampTicks = stampTicks;
+                return repaired;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                return NormalizeTolerant(freshText, out backupFailed, requireBackup: true, paths);
+            }
         }
         finally { if (held) { try { gate.ReleaseMutex(); } catch { } } }
     }
 
-    public static Settings Load()
+    /// <summary>
+    /// "No settings.json" is only believed under the same lock edits use: another copy may be between two steps of a save. Seen again
+    /// under the lock, a missing file really is a first run and the usual choices are saved.
+    /// </summary>
+    private static Settings LoadOrCreateUnderLock(StoragePaths paths, out long stampTicks, out bool usedFallback)
     {
+        usedFallback = false;
+        if (!Path.IsPathFullyQualified(paths.SettingsFile))
+        {
+            usedFallback = true;
+            stampTicks = 0;
+            return Unreadable();
+        }
+        using var gate = new Mutex(false, Instance.SettingsLockName);
+        bool held = false;
+        try { held = gate.WaitOne(4000); }
+        catch (AbandonedMutexException) { held = true; }
         try
         {
-            if (File.Exists(FilePath))
+            if (!held)
+            {
+                usedFallback = true;
+                if (_lastGoodJson is { } g) { stampTicks = _lastGoodStampTicks; return Normalize(g); }
+                stampTicks = 0;
+                return Unreadable();
+            }
+            return LoadOrCreateLocked(paths, out stampTicks, out usedFallback);
+        }
+        finally { if (held) { try { gate.ReleaseMutex(); } catch { } } }
+    }
+
+    private static Settings LoadOrCreateLocked(StoragePaths paths, out long stampTicks, out bool usedFallback)
+    {
+        usedFallback = false;
+        if (File.Exists(paths.SettingsFile))
+        {
+            long s1 = FileStampTicks(paths);
+            var text = ReadFileText(paths.SettingsFile, out _);
+            if (text is not null)
+            {
+                long s2 = FileStampTicks(paths);
+                if (s1 != s2)
+                {
+                    var retry = ReadFileText(paths.SettingsFile, out _);
+                    if (retry is not null) { text = retry; s1 = FileStampTicks(paths); }
+                }
+                stampTicks = s1;
+                return Parse(paths, text, out _, ref stampTicks, ref usedFallback, holdsSettingsLock: true);
+            }
+            usedFallback = true;
+            if (_lastGoodJson is { } g2) { stampTicks = _lastGoodStampTicks; return Normalize(g2); }
+            stampTicks = 0;
+            return Unreadable();
+        }
+        var fresh = new Settings { FirstRun = true };
+        fresh.Save(paths);
+        stampTicks = FileStampTicks(paths);
+        return fresh;
+    }
+
+    public static Settings Load() => Load(out _, out _);
+
+    internal static Settings Load(out long stampTicks) => Load(out stampTicks, out _);
+
+    internal static Settings Load(out long stampTicks, out bool usedFallback)
+    {
+        stampTicks = 0;
+        usedFallback = false;
+        _problem = null;
+        var paths = StoragePaths.TryResolve();
+        if (paths is null)
+        {
+            usedFallback = true;
+            return Unreadable();
+        }
+        return Load(paths, out stampTicks, out usedFallback);
+    }
+
+    private static Settings Load(StoragePaths paths, out long stampTicks, out bool usedFallback)
+    {
+        stampTicks = 0;
+        usedFallback = false;
+        try
+        {
+            if (File.Exists(paths.SettingsFile))
             {
                 // The file may be busy (another copy is writing it) or half written: look again a few times before believing it.
-                var text = ReadFileText(out var last);
+                long s1 = FileStampTicks(paths);
+                var text = ReadFileText(paths.SettingsFile, out var last);
+                long s2 = FileStampTicks(paths);
+                if (s1 != s2 && text is not null)
+                {
+                    var retry = ReadFileText(paths.SettingsFile, out last);
+                    if (retry is not null) { text = retry; s1 = FileStampTicks(paths); }
+                }
                 if (text is null)
                 {
-                    // Could not read it at all just now: keep what was last read fine, never fall back to the usual choices over a busy file.
-                    Log.WriteOnce(last ?? new IOException("settings.json could not be read"));
-                    return _lastGoodJson is { } g ? Normalize(g) : Unreadable();
+                    // Could not read it at all just now: keep what was last read fine (and its original stamp), never fall back to defaults over a busy file.
+                    Log.WriteOnce(last ?? new IOException("settings.json could not be read"), paths);
+                    usedFallback = true;
+                    if (_lastGoodJson is { } g) { stampTicks = _lastGoodStampTicks; return Normalize(g); }
+                    return Unreadable();
                 }
-                return Parse(text);
+                stampTicks = s1;
+                return Parse(paths, text, out _, ref stampTicks, ref usedFallback, holdsSettingsLock: false);
             }
-            return LoadOrCreateUnderLock();
+            return LoadOrCreateUnderLock(paths, out stampTicks, out usedFallback);
         }
-        catch (Exception ex) { Log.Write(ex); }
-        return _lastGoodJson is { } g2 ? Normalize(g2) : Unreadable();
+        catch (Exception ex) { Log.Write(ex, paths); }
+        usedFallback = true;
+        if (_lastGoodJson is { } g2) { stampTicks = _lastGoodStampTicks; return Normalize(g2); }
+        return Unreadable();
     }
 
     /// <summary>
@@ -160,6 +350,19 @@ internal sealed class Settings
     /// </summary>
     public static (Settings Settings, bool Saved) Edit(Action<Settings> change)
     {
+        var (settings, saved, _) = EditWithStamp(change);
+        return (settings, saved);
+    }
+
+    internal static (Settings Settings, bool Saved, long StampTicks) EditWithStamp(Action<Settings> change)
+    {
+        _problem = null;
+        var paths = StoragePaths.TryResolve();
+        if (paths is null)
+        {
+            Log.WriteOnce(new DirectoryNotFoundException("Local application data folder is unavailable."));
+            return (Unreadable(), false, 0);
+        }
         using var gate = new Mutex(false, Instance.SettingsLockName);
         bool held = false;
         try { held = gate.WaitOne(4000); }
@@ -169,22 +372,41 @@ internal sealed class Settings
             if (!held)
             {
                 // Another copy still holds the lock: changing now could overwrite its newer choice. Do nothing and say so.
-                Log.WriteOnce(new TimeoutException("settings.json was busy: the change was not applied"));
-                _problem ??= "Spotlight could not save that change because its settings file was busy. Please try again.";
-                return (Load(), false);
+                Log.WriteOnce(new TimeoutException("settings.json was busy: the change was not applied"), paths);
+                var fallback = Load(paths, out long stamp, out _);
+                _problem = "Spotlight could not save that change because its settings file was busy. Please try again.";
+                return (fallback, false, stamp);
             }
             string? current = null;
-            if (File.Exists(FilePath) && (current = ReadFileText(out var readError)) is null)
+            if (File.Exists(paths.SettingsFile) && (current = ReadFileText(paths.SettingsFile, out var readError)) is null)
             {
                 // The file exists but cannot be read right now: an edit built on defaults would overwrite the user's real choices.
-                Log.WriteOnce(readError ?? new IOException("settings.json could not be read"));
-                _problem ??= "Spotlight could not save that change because its settings file could not be read just now. Please try again.";
-                return (Load(), false);
+                Log.WriteOnce(readError ?? new IOException("settings.json could not be read"), paths);
+                var fallback = Load(paths, out long stamp, out _);
+                _problem = "Spotlight could not save that change because its settings file could not be read just now. Please try again.";
+                return (fallback, false, stamp);
             }
-            var s = current is null ? Load() : Parse(current); // the text just read: no second read that could fall back to defaults
-            change(s);
-            bool saved = s.Save();
-            return (s, saved);
+            bool backupFailed = false;
+            bool unusedFallback = false;
+            long editStamp = FileStampTicks(paths);
+            var before = current is null
+                ? LoadOrCreateLocked(paths, out editStamp, out unusedFallback)
+                : Parse(paths, current, out backupFailed, ref editStamp, ref unusedFallback, holdsSettingsLock: true); // the text just read: no second read that could fall back to defaults
+            if (backupFailed)
+            {
+                Log.WriteOnce(new IOException("settings.json could not be backed up to settings.bad.json: the change was not applied"), paths);
+                _problem = "Spotlight could not back up its damaged settings file as settings.bad.json, so it kept the original file and did not save this change. Please try again.";
+                return (before, false, FileStampTicks(paths));
+            }
+            if (before.Unavailable)
+                return (before, false, 0);
+
+            var candidate = Normalize(JsonSerializer.Serialize(before));
+            change(candidate);
+            bool saved = candidate.Save(paths);
+            if (!saved)
+                return (before, false, FileStampTicks(paths));
+            return (candidate, true, FileStampTicks(paths));
         }
         finally { if (held) { try { gate.ReleaseMutex(); } catch { } } }
     }
@@ -196,9 +418,29 @@ internal sealed class Settings
     public static bool Change(Action<Settings> change)
     {
         var (_, saved) = Edit(change);
-        try { using var e = new EventWaitHandle(false, EventResetMode.AutoReset, Instance.ReloadEventName); e.Set(); }
-        catch (Exception ex) { Log.Write(ex); }
+        if (saved)
+        {
+            try { using var e = new EventWaitHandle(false, EventResetMode.AutoReset, Instance.ReloadEventName); e.Set(); }
+            catch (Exception ex) { Log.Write(ex); }
+        }
         return saved;
+    }
+
+    /// <summary>
+    /// Applies a setting change and reloads the resulting view without letting a subsequent Load overwrite
+    /// an edit-refused problem message.
+    /// </summary>
+    internal static (Settings View, bool Saved, string? Problem, long StampTicks, bool UsedFallback) ChangeAndReload(Action<Settings> change)
+    {
+        bool saved = Change(change);
+        string? problem = saved ? null : TakeProblem();
+        var view = Load(out long stampTicks, out bool usedFallback);
+        if (!saved)
+        {
+            problem ??= TakeProblem();
+            TakeProblem();
+        }
+        return (view, saved, problem, stampTicks, usedFallback);
     }
 
     /// <summary>Reads settings.json text. A version 1.0.0 file (Strength, no DimPercent) keeps its darkness; a bad number is pulled into range.</summary>
@@ -225,58 +467,147 @@ internal sealed class Settings
     /// A damaged file: keep every field that still reads fine (one bad field must not cost the user all the others), save a copy of the
     /// damaged file as settings.bad.json, and remember a message so the tray can say so once.
     /// </summary>
-    internal static Settings NormalizeTolerant(string json)
+    internal static Settings NormalizeTolerant(string json) => NormalizeTolerant(json, out _, requireBackup: false, paths: null);
+
+    private static Settings NormalizeTolerant(string json, out bool backupFailed, bool requireBackup, StoragePaths? paths)
     {
+        backupFailed = false;
         var s = new Settings(); bool hasPercent = false, skipped = false;
         try
         {
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                foreach (var prop in typeof(Settings).GetProperties())
+                var props = typeof(Settings).GetProperties()
+                    .Where(p => p.CanWrite && !p.GetCustomAttributes(typeof(JsonIgnoreAttribute), false).Any(a => ((JsonIgnoreAttribute)a).Condition == JsonIgnoreCondition.Always))
+                    .ToDictionary(p => p.Name, StringComparer.Ordinal);
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in doc.RootElement.EnumerateObject())
                 {
-                    if (!prop.CanWrite || prop.GetCustomAttributes(typeof(JsonIgnoreAttribute), false).Any(a => ((JsonIgnoreAttribute)a).Condition == JsonIgnoreCondition.Always)) continue;
-                    var match = doc.RootElement.EnumerateObject().FirstOrDefault(x => x.Name == prop.Name);
-                    if (match.Value.ValueKind == JsonValueKind.Undefined) continue;
-                    try { prop.SetValue(s, JsonSerializer.Deserialize(match.Value.GetRawText(), prop.PropertyType)); if (prop.Name == "DimPercent") hasPercent = true; }
+                    if (!seen.Add(entry.Name)) skipped = true;
+                    if (!props.TryGetValue(entry.Name, out var prop)) continue;
+                    try
+                    {
+                        var val = JsonSerializer.Deserialize(entry.Value.GetRawText(), prop.PropertyType);
+                        prop.SetValue(s, val);
+                        if (prop.Name == "DimPercent") hasPercent = true;
+                    }
                     catch (Exception) { skipped = true; }
                 }
             }
             else skipped = true;
         }
         catch (JsonException) { skipped = true; }
-        if (skipped)
+        if (skipped || requireBackup)
         {
-            try { File.Copy(FilePath, Path.Combine(Dir, "settings.bad.json"), true); } catch (Exception ex) { Log.Write(ex); }
-            _problem = "Spotlight could not read part of its settings file, so it used the usual choices for that part. A copy of the damaged file was saved next to it as settings.bad.json.";
-            Log.Write(new InvalidDataException("settings.json was damaged; kept what could be read, saved settings.bad.json"));
+            paths ??= StoragePaths.TryResolve();
+            if (paths is null || !Path.IsPathFullyQualified(paths.SettingsFile) || !Path.IsPathFullyQualified(paths.BadFile) || !Path.IsPathFullyQualified(paths.BadTmpFile))
+            {
+                backupFailed = true;
+                _problem = "Spotlight could not read part of its settings file, and its local settings folder is unavailable.";
+                return Fix(s, hasPercent);
+            }
+            string settingsPath = paths.SettingsFile;
+            string badPath = paths.BadFile;
+            string badTmp = paths.BadTmpFile;
+            bool backedUp = false;
+            bool wroteBadTmp = false;
+            using var backupGate = new Mutex(false, Instance.BackupLockName);
+            bool gateHeld = false;
+            try { gateHeld = backupGate.WaitOne(1500); }
+            catch (AbandonedMutexException) { gateHeld = true; }
+            try
+            {
+                if (gateHeld)
+                {
+                    File.Copy(settingsPath, badTmp, true);
+                    wroteBadTmp = true;
+                    for (int i = 0; ; i++)
+                    {
+                        try { File.Move(badTmp, badPath, true); break; }
+                        catch (Exception ex) when (i < 5 && (ex is IOException || ex is UnauthorizedAccessException)) { Thread.Sleep(30); }
+                    }
+                    backedUp = true;
+                }
+                else
+                {
+                    Log.WriteOnce(new TimeoutException("settings.bad.json backup lock was busy"), paths);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Write(ex, paths);
+                if (wroteBadTmp) TryDeleteOwnedFile(badTmp);
+            }
+            finally { if (gateHeld) { try { backupGate.ReleaseMutex(); } catch { } } }
+            backupFailed = !backedUp;
+            if (backedUp)
+            {
+                _problem = "Spotlight could not read part of its settings file, so it used the usual choices for that part. A copy of the damaged file was saved next to it as settings.bad.json.";
+                Log.Write(new InvalidDataException("settings.json was damaged; kept what could be read, saved settings.bad.json"), paths);
+            }
+            else
+            {
+                _problem = "Spotlight could not read part of its settings file, so it used the usual choices for that part, and could not save a backup copy as settings.bad.json.";
+                Log.Write(new InvalidDataException("settings.json was damaged; kept what could be read, backup to settings.bad.json failed"), paths);
+            }
         }
         return Fix(s, hasPercent);
     }
 
     public bool Save()
     {
+        var paths = StoragePaths.TryResolve();
+        if (paths is null)
+        {
+            Log.WriteOnce(new DirectoryNotFoundException("Local application data folder is unavailable."));
+            _problem = "Spotlight could not save your settings just now (the settings folder is unavailable). Your last choices are still in use.";
+            return false;
+        }
+        return Save(paths);
+    }
+
+    internal bool Save(StoragePaths paths)
+    {
+        if (paths is null || !Path.IsPathFullyQualified(paths.Dir) || !Path.IsPathFullyQualified(paths.SettingsFile) || !Path.IsPathFullyQualified(paths.SettingsTmpFile))
+        {
+            Log.WriteOnce(new DirectoryNotFoundException("Local application data folder is unavailable."));
+            _problem = "Spotlight could not save your settings just now (the settings folder is unavailable). Your last choices are still in use.";
+            return false;
+        }
+        string tmp = paths.SettingsTmpFile;
+        string target = paths.SettingsFile;
+        bool wroteTmp = false;
         try
         {
-            Directory.CreateDirectory(Dir);
+            Directory.CreateDirectory(paths.Dir);
             // Write a new file beside it and swap it in, so nobody ever reads half a file.
-            string tmp = FilePath + ".tmp";
             string text = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
             File.WriteAllText(tmp, text);
+            wroteTmp = true;
+            long prevTicks = FileStampTicks(paths);
             // Move over the old file in one step (the name never goes missing, unlike File.Replace); another copy reading it at that
             // very moment can make the move fail briefly, so try a few times.
             for (int i = 0; ; i++)
             {
-                try { File.Move(tmp, FilePath, true); break; }
+                try { File.Move(tmp, target, true); break; }
                 catch (Exception ex) when (i < 5 && (ex is IOException || ex is UnauthorizedAccessException)) { Thread.Sleep(30); }
             }
+            try
+            {
+                long nowTicks = File.GetLastWriteTimeUtc(target).Ticks;
+                if (nowTicks <= prevTicks) File.SetLastWriteTimeUtc(target, new DateTime(prevTicks + 1, DateTimeKind.Utc));
+            }
+            catch { }
             _lastGoodJson = text;
+            _lastGoodStampTicks = FileStampTicks(paths);
             return true;
         }
         catch (Exception ex)
         {
-            Log.Write(ex);
-            _problem ??= "Spotlight could not save your settings just now (the file may be locked or the disk full). Your last choices are still in use.";
+            Log.Write(ex, paths);
+            if (wroteTmp) TryDeleteOwnedFile(tmp);
+            _problem = "Spotlight could not save your settings just now (the file may be locked or the disk full). Your last choices are still in use.";
             return false;
         }
     }
@@ -286,13 +617,11 @@ internal sealed class Settings
     public static bool IsTempCopy =>
         Environment.ProcessPath?.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase) == true;
 
-    private static string StartupFile => Path.Combine(Dir, "startup-entry.txt");
-
     public static bool StartsAtSignIn()
     {
         try
         {
-            if (Instance.IsTest) return File.Exists(StartupFile) && File.ReadAllText(StartupFile).Length > 0;
+            if (Instance.IsTest) return StoragePaths.TryResolve() is { } paths && File.Exists(paths.StartupFile) && File.ReadAllText(paths.StartupFile).Length > 0;
             using var key = Registry.CurrentUser.OpenSubKey(RunKey);
             return key?.GetValue(Instance.EntryName) is string s && s.Length > 0;
         }
@@ -301,20 +630,23 @@ internal sealed class Settings
 
     public static void SetStartAtSignIn(bool on)
     {
+        StoragePaths? paths = null;
         try
         {
             if (Instance.IsTest)
             {
-                Directory.CreateDirectory(Dir);
-                if (on) File.WriteAllText(StartupFile, $"\"{Environment.ProcessPath}\"");
-                else File.Delete(StartupFile);
+                paths = StoragePaths.TryResolve();
+                if (paths is null) return;
+                Directory.CreateDirectory(paths.Dir);
+                if (on) File.WriteAllText(paths.StartupFile, $"\"{Environment.ProcessPath}\"");
+                else if (File.Exists(paths.StartupFile)) File.Delete(paths.StartupFile);
                 return;
             }
             using var key = Registry.CurrentUser.CreateSubKey(RunKey);
             if (on) key.SetValue(Instance.EntryName, $"\"{Environment.ProcessPath}\"");
             else key.DeleteValue(Instance.EntryName, false);
         }
-        catch (Exception ex) { Log.Write(ex); }
+        catch (Exception ex) { Log.Write(ex, paths); }
     }
 
     /// <summary>The installed copy is the one with the installer's uninstaller (unins000.exe) beside it.</summary>
@@ -327,19 +659,21 @@ internal sealed class Settings
     /// </summary>
     public static void RefreshStartupPath()
     {
+        StoragePaths? paths = null;
         try
         {
             string want = $"\"{Environment.ProcessPath}\"";
             if (Instance.IsTest)
             {
-                if (File.Exists(StartupFile) && File.ReadAllText(StartupFile) is { Length: > 0 } t && t != want) File.WriteAllText(StartupFile, want);
+                paths = StoragePaths.TryResolve();
+                if (paths is not null && File.Exists(paths.StartupFile) && File.ReadAllText(paths.StartupFile) is { Length: > 0 } t && t != want) File.WriteAllText(paths.StartupFile, want);
                 return;
             }
             if (!IsInstalledCopy(Environment.ProcessPath, File.Exists)) return;
             using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
             if (key?.GetValue(Instance.EntryName) is string s && s.Length > 0 && s != want) key.SetValue(Instance.EntryName, want);
         }
-        catch (Exception ex) { Log.Write(ex); }
+        catch (Exception ex) { Log.Write(ex, paths); }
     }
 }
 
@@ -348,22 +682,24 @@ internal static class Log
     private static readonly HashSet<string> Seen = new();
 
     /// <summary>Logs each distinct error once (same type and message), so a repeating failure cannot flood log.txt. Returns true if it was new.</summary>
-    public static bool WriteOnce(Exception ex)
+    public static bool WriteOnce(Exception ex, Settings.StoragePaths? paths = null)
     {
         bool isNew;
         lock (Seen) isNew = Seen.Add(ex.GetType().FullName + ":" + ex.Message);
-        if (isNew) Write(ex);
+        if (isNew) Write(ex, paths);
         return isNew;
     }
 
-    public static void Write(Exception? ex)
+    public static void Write(Exception? ex, Settings.StoragePaths? paths = null)
     {
         try
         {
-            Directory.CreateDirectory(Settings.Dir);
-            var logPath = Path.Combine(Settings.Dir, "log.txt");
+            paths ??= Settings.StoragePaths.TryResolve();
+            if (paths is null || !Path.IsPathFullyQualified(paths.Dir) || !Path.IsPathFullyQualified(paths.LogFile)) return;
+            Directory.CreateDirectory(paths.Dir);
+            var logPath = paths.LogFile;
             if (File.Exists(logPath) && new FileInfo(logPath).Length > 200_000) File.Delete(logPath); // the log never grows without limit
-            File.AppendAllText(Path.Combine(Settings.Dir, "log.txt"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {ex}{Environment.NewLine}");
+            File.AppendAllText(logPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {ex}{Environment.NewLine}");
         }
         catch { }
     }
