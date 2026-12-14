@@ -198,9 +198,23 @@ class _ComTextRange:
         self.ptr = None
 
 
+def _u16_len(text):
+    return len((text or "").encode("utf-16-le", "surrogatepass")) // 2
+
+
 def _short_u16_hash(text):
     raw = (text or "").encode("utf-16-le", "surrogatepass")
     return len(raw) // 2, hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _read_bounded_u16_text(rng, max_units=_UIA_MAX_RAW_CHARS):
+    txt = rng.get_text(max_units + 1)
+    if txt is None:
+        return None, None
+    u16 = _u16_len(txt)
+    if u16 > max_units:
+        return None, None
+    return txt, u16
 
 
 def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
@@ -218,10 +232,8 @@ def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
             cmp_start = clone.compare_endpoints(0, doc_rng, 0)
             if cmp_start < 0:
                 clone.move_endpoint_by_range(0, doc_rng, 0)
-                txt = clone.get_text(_UIA_MAX_RAW_CHARS + 1)
-                if txt is None or len(txt) > _UIA_MAX_RAW_CHARS:
-                    return None
-                return len(txt.encode("utf-16-le", "surrogatepass")) // 2
+                _, u16 = _read_bounded_u16_text(clone)
+                return u16
             if moved < -_UIA_OFFSET_CAP or cmp_start != 0:
                 return None
             return abs(moved)
@@ -230,10 +242,8 @@ def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
         cmp_end = clone.compare_endpoints(1, doc_rng, 1)
         if cmp_end > 0:
             clone.move_endpoint_by_range(1, doc_rng, 1)
-            txt = clone.get_text(_UIA_MAX_RAW_CHARS + 1)
-            if txt is None or len(txt) > _UIA_MAX_RAW_CHARS:
-                return None
-            return len(txt.encode("utf-16-le", "surrogatepass")) // 2
+            _, u16 = _read_bounded_u16_text(clone)
+            return u16
         if moved > _UIA_OFFSET_CAP or cmp_end != 0:
             return None
         return moved
@@ -272,7 +282,7 @@ def _read_bounded_window_side(rng, is_left, doc_rng=None):
                 clone.move_endpoint_by_range(1, doc_rng, 1)
         read_cap = limit * 4 + 16
         txt = clone.get_text(read_cap)
-        if txt is None or len(txt) >= read_cap:
+        if txt is None or len(txt) >= read_cap or _u16_len(txt) >= read_cap:
             return None
         txt = txt[-limit:] if is_left else txt[:limit]
         return moved, txt
@@ -334,8 +344,8 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                 if out.get("is_password"):
                     sigs.append(None)
                     continue
-                txt = rng.get_text(_UIA_MAX_RAW_CHARS + 1)
-                if txt is None or len(txt) > _UIA_MAX_RAW_CHARS:
+                txt, sel_u16 = _read_bounded_u16_text(rng)
+                if txt is None:
                     sigs.append(None)
                     continue
                 if hasattr(rng, "move_endpoint_by_unit"):
@@ -355,15 +365,14 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                         continue
                     try:
                         prefix_rng.move_endpoint_by_range(1, rng, 0)
-                        prefix_txt = prefix_rng.get_text(_UIA_MAX_RAW_CHARS + 1)
+                        prefix_txt, _ = _read_bounded_u16_text(prefix_rng)
                     finally:
                         if hasattr(prefix_rng, "release"):
                             prefix_rng.release()
-                    if prefix_txt is None or len(prefix_txt) > _UIA_MAX_RAW_CHARS:
+                    if prefix_txt is None:
                         sigs.append(None)
                         continue
                     lo, p_hash = _short_u16_hash(prefix_txt)
-                sel_u16 = len(txt.encode("utf-16-le", "surrogatepass")) // 2
                 sel_id = selection_identity(txt)
                 sigs.append(f"{lo}:{lo + sel_u16}:{p_hash}:{sel_id}")
                 selected_texts.append((txt, sel_id))
@@ -396,10 +405,9 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                 else:
                     try:
                         prefix_rng.move_endpoint_by_range(1, first_collapsed, 0)
-                        prefix_txt = prefix_rng.get_text(_UIA_MAX_RAW_CHARS + 1)
-                        doc_txt = doc_rng.get_text(_UIA_MAX_RAW_CHARS + 1)
-                        if (prefix_txt is None or doc_txt is None
-                                or len(prefix_txt) > _UIA_MAX_RAW_CHARS or len(doc_txt) > _UIA_MAX_RAW_CHARS):
+                        prefix_txt, _ = _read_bounded_u16_text(prefix_rng)
+                        doc_txt, _ = _read_bounded_u16_text(doc_rng)
+                        if prefix_txt is None or doc_txt is None:
                             out["selection_state"] = ("unreadable", None)
                         else:
                             pos, p_hash = _short_u16_hash(prefix_txt)

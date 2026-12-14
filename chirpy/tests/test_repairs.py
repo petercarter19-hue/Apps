@@ -4261,3 +4261,139 @@ def test_rc7_1_chrome_uia_overshoot_clamps_to_doc_and_blocks_wrong_field(monkeyp
     assert ok_inp is True and info_inp is None, f"Empty Chrome input Unicode delivery failed: {info_inp}"
     assert si.text() == "Hello" and state["field"] == "Hello"
     assert cb.data == {2: 111222} and cb.empty_calls == 0
+
+
+def test_rc8_1_utf16_bounded_reads_reject_truncated_emoji_prefixes_and_selections(monkeypatch):
+    # Models Windows COM BSTR GetText(max_units) capping by UTF-16 code units, not Python codepoints,
+    # alongside Chrome MoveEndpointByUnit DOM overshoot.
+    page_prefix = "Page Header\n"
+    page_suffix = "\nFooter"
+    doc = {"field": "\U0001F680" + ("A" * 20000), "sel_start": 17000, "sel_end": 17001}
+
+    def full_page():
+        return page_prefix + doc["field"] + page_suffix
+
+    class FakeUtf16OvershootRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+
+        def clone(self):
+            return FakeUtf16OvershootRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            total = len(full_page())
+            if end_id == 0:
+                nxt = max(0, min(total, self.s + int(count)))
+                delta = nxt - self.s
+                self.s = nxt
+                return delta
+            nxt = max(0, min(total, self.e + int(count)))
+            delta = nxt - self.e
+            self.e = nxt
+            return delta
+
+        def get_text(self, max_units):
+            assert 0 < max_units <= 16385, f"Unbounded get_text({max_units})"
+            seg = full_page()[self.s:self.e]
+            raw = seg.encode("utf-16-le", "surrogatepass")
+            return raw[: int(max_units) * 2].decode("utf-16-le", "surrogatepass")
+
+        def release(self):
+            pass
+
+    def probe_utf16(use_unit=True):
+        off0 = len(page_prefix)
+        if not use_unit:
+            class NonUnitRange:
+                def __init__(self, s, e):
+                    self._r = FakeUtf16OvershootRange(s, e)
+                def clone(self):
+                    c = self._r.clone()
+                    return NonUnitRange(c.s, c.e)
+                def compare_endpoints(self, se, t, te):
+                    return self._r.compare_endpoints(se, t._r, te)
+                def move_endpoint_by_range(self, eid, t, te):
+                    return self._r.move_endpoint_by_range(eid, t._r, te)
+                def get_text(self, mu):
+                    return self._r.get_text(mu)
+                def release(self):
+                    pass
+
+            doc_rng = NonUnitRange(off0, off0 + len(doc["field"]))
+            sel_rng = NonUnitRange(off0 + doc["sel_start"], off0 + doc["sel_end"])
+        else:
+            doc_rng = FakeUtf16OvershootRange(off0, off0 + len(doc["field"]))
+            sel_rng = FakeUtf16OvershootRange(off0 + doc["sel_start"], off0 + doc["sel_end"])
+        return commands._query_uia_focus_from_objs(
+            runtime_id=("uia", "utf16-editor"),
+            is_password=False,
+            is_read_only=False,
+            get_doc_range=lambda: doc_rng,
+            get_sel_ranges=lambda: [sel_rng],
+        )
+
+    tool = make_tool(monkeypatch)
+
+    # 1. Counterexample from ef75bcac review:
+    # Leading emoji (2 UTF-16 units) + 20,000 'A's; selecting 'A' at 17,000 vs 18,000 MUST NOT collide!
+    doc["sel_start"], doc["sel_end"] = 17000, 17001
+    s_17k = probe_utf16()
+    doc["sel_start"], doc["sel_end"] = 18000, 18001
+    s_18k = probe_utf16()
+    assert s_17k["selection_state"] == ("selected", None)
+    assert s_18k["selection_state"] == ("selected", None)
+    assert tool._destination_problem(
+        verified_win(selection_state=s_17k["selection_state"]),
+        verified_win(selection_state=s_18k["selection_state"]),
+    ) in ("changed", "unchecked")
+
+    # Collapsed caret past UTF-16 cap in overshooting field also fails closed ("unreadable", None):
+    doc["sel_start"] = doc["sel_end"] = 17000
+    assert probe_utf16()["selection_state"] == ("unreadable", None)
+
+    # Exact UTF-16 boundary: 1 emoji (2 u16) + 16,382 'A's = 16,384 u16 ACCEPTED; 16,383 'A's = 16,385 u16 REJECTED!
+    doc["sel_start"], doc["sel_end"] = 16383, 16384  # prefix = 1 emoji + 16382 'A's = 16384 UTF-16 units
+    s_edge_ok = probe_utf16()
+    assert s_edge_ok["selection_state"][0] == "selected" and s_edge_ok["selection_state"][1] is not None
+    assert s_edge_ok["selection_state"][1].startswith("16384:16385:")
+
+    doc["sel_start"], doc["sel_end"] = 16384, 16385  # prefix = 1 emoji + 16383 'A's = 16385 UTF-16 units (> 16384)
+    s_edge_bad = probe_utf16()
+    assert s_edge_bad["selection_state"] == ("selected", None)
+
+    # 2. Selection range itself exceeding 16,384 UTF-16 units (1 emoji + 16,383 'A's = 16,384 Python chars!) MUST reject:
+    doc["sel_start"], doc["sel_end"] = 0, 16384
+    assert probe_utf16()["selection_state"] == ("selected", None)
+
+    # 3. Non-unit prefix fallback also checks UTF-16 code units:
+    doc["sel_start"], doc["sel_end"] = 16384, 16385
+    assert probe_utf16(use_unit=False)["selection_state"] == ("selected", None)
+    doc["sel_start"] = doc["sel_end"] = 16384
+    assert probe_utf16(use_unit=False)["selection_state"] == ("unreadable", None)
+
+    # 4. Normal valid short/medium emoji cases work cleanly and distinguish movement:
+    doc["field"] = "\U0001F680 Hello world \U0001F600"
+    doc["sel_start"] = doc["sel_end"] = len(doc["field"])
+    s_norm_end = probe_utf16()
+    expected_u16 = len(doc["field"].encode("utf-16-le")) // 2
+    assert s_norm_end["selection_state"][0] == "none"
+    assert s_norm_end["selection_state"][1].startswith(f"caret:{expected_u16}:{expected_u16}:")
+    assert s_norm_end["caret_window"] == (doc["field"], "")
+
+    doc["sel_start"], doc["sel_end"] = 1, 7  # " Hello" right after leading emoji
+    s_norm_sel = probe_utf16()
+    assert s_norm_sel["selection_state"][0] == "selected"
+    assert s_norm_sel["selection_state"][1].startswith("2:8:")
+    assert s_norm_sel.get("selection_probe_id") == commands.selection_identity(" Hello")
