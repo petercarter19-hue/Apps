@@ -3185,10 +3185,14 @@ def test_recheck_5_process_ownership_parses_canonical_script_argument(tmp_path):
     py = str(py_dir / "python.exe")
 
     cases = [
-        # Real installed launchers:
+        # Real installed launchers (absolute paths only):
         (101, "pythonw.exe", pyw, f'"{pyw}" -s -E "{install_dir / "voicetool.py"}" --settings', True),
         (102, "python.exe", py, f'"{py}" -u "{install_dir / "light_start.py"}"', True),
-        (103, "pythonw.exe", pyw, f'"{pyw}" -s -E "voicetool.py"', True),
+        # Counterexample 0: unresolved relative/drive-relative names cannot prove working directory!
+        (103, "pythonw.exe", pyw, f'"{pyw}" -s -E "voicetool.py"', False),
+        (104, "pythonw.exe", pyw, f'"{pyw}" -s -E ".\\voicetool.py"', False),
+        (105, "pythonw.exe", pyw, f'"{pyw}" "\\voicetool.py"', False),
+        (106, "pythonw.exe", pyw, f'"{pyw}" "C:voicetool.py"', False),
         # Counterexample 1: different script in same runtime passing voicetool.py as a file argument!
         (201, "python.exe", py, f'"{py}" -s "{install_dir / "tools" / "inspect.py"}" "{install_dir / "voicetool.py"}"', False),
         (202, "python.exe", py, f'"{py}" "D:\\scripts\\backup.py" voicetool.py', False),
@@ -3403,7 +3407,7 @@ def test_rc4b_r3_bounded_uia_window_probe_handles_long_doc_and_aborts_on_lost_ca
 
         def get_text(self, max_len):
             doc_state["get_calls"].append(int(max_len))
-            assert max_len > 0 and max_len <= 1024, f"Unbounded UIA get_text call: {max_len}"
+            assert max_len > 0 and max_len <= 4096, f"Unbounded UIA get_text call: {max_len}"
             seg = doc_state["text"][self.s:self.e]
             return seg[:max_len]
 
@@ -3417,9 +3421,9 @@ def test_rc4b_r3_bounded_uia_window_probe_handles_long_doc_and_aborts_on_lost_ca
         get_doc_range=lambda: FakeBoundedUiaRange(0, len(doc_state["text"])),
         get_sel_ranges=lambda: [FakeBoundedUiaRange(doc_state["caret"], doc_state["caret"])],
     )
-    assert snap["selection_state"][0] == "none" and snap["selection_state"][1].startswith("window:")
+    assert snap["selection_state"][0] == "none" and snap["selection_state"][1].startswith("caret:50000:100000:")
     assert snap.get("caret_window") == (doc_state["text"][50000 - 512:50000], doc_state["text"][50000:50256])
-    assert doc_state["get_calls"] and max(doc_state["get_calls"]) <= 513
+    assert doc_state["get_calls"] and max(doc_state["get_calls"]) <= commands._UIA_CARET_LEFT * 4 + 16
 
     # Also verify non-unit FakeTextRange exceeding _UIA_MAX_RAW_CHARS fails closed rather than unbounded get_text(-1):
     class RawOverCapRange:
@@ -3578,3 +3582,393 @@ def test_rc4b_stop_latch_quits_when_signaled_during_startup(monkeypatch):
     monkeypatch.setattr(vt, "VoiceTool", DelayedVoiceTool)
     vt.main()
     assert "quit" in quit_calls, "Stop signal during VoiceTool initialization must latch and invoke tool._quit!"
+
+
+# ==============================================================================
+# Focused 8d8722c4 recheck repairs (findings 1-3)
+# ==============================================================================
+
+def test_rc5_1_destination_identity_repeated_text_long_selection_512_crossing_and_password(monkeypatch):
+    doc_state = {"text": "A" * 2000, "caret": 600, "sel_start": 600, "sel_end": 600, "get_calls": []}
+
+    class FakeUnitRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+
+        def clone(self):
+            return FakeUnitRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            if end_id == 0:
+                new_pos = max(0, min(len(doc_state["text"]), self.s + int(count)))
+                delta = new_pos - self.s
+                self.s = new_pos
+                return delta
+            new_pos = max(0, min(len(doc_state["text"]), self.e + int(count)))
+            delta = new_pos - self.e
+            self.e = new_pos
+            return delta
+
+        def get_text(self, max_len):
+            doc_state["get_calls"].append(int(max_len))
+            assert 0 < max_len <= 16385, f"Unbounded get_text: {max_len}"
+            return doc_state["text"][self.s:self.e][:max_len]
+
+        def release(self):
+            pass
+
+    def probe_doc(pw=False):
+        return commands._query_uia_focus_from_objs(
+            runtime_id=("uia", "editor"),
+            is_password=pw,
+            is_read_only=False,
+            get_doc_range=lambda: FakeUnitRange(0, len(doc_state["text"])),
+            get_sel_ranges=lambda: [FakeUnitRange(doc_state["sel_start"], doc_state["sel_end"])],
+        )
+
+    # 1a: 2,000 identical 'A's -> offset 600 vs 900 MUST differ and refuse ordinary paste!
+    snap_600 = probe_doc()
+    doc_state["sel_start"] = doc_state["sel_end"] = doc_state["caret"] = 900
+    snap_900 = probe_doc()
+    assert snap_600["selection_state"][0] == "none"
+    assert snap_600["selection_state"] != snap_900["selection_state"], (
+        "Caret move inside 2,000 identical characters must change selection_state!"
+    )
+    tool = make_tool(monkeypatch)
+    win_600 = verified_win(selection_state=snap_600["selection_state"]) | {"caret_window": snap_600.get("caret_window")}
+    win_900 = verified_win(selection_state=snap_900["selection_state"]) | {"caret_window": snap_900.get("caret_window")}
+    assert tool._destination_problem(win_600, win_900) == "changed"
+
+    # Saturation (> _UIA_OFFSET_CAP) where start cannot be verified against doc_rng must fail closed:
+    huge = "B" * (commands._UIA_OFFSET_CAP + 500)
+    doc_state["text"] = huge
+    doc_state["sel_start"] = doc_state["sel_end"] = commands._UIA_OFFSET_CAP + 200
+    snap_sat = probe_doc()
+    assert snap_sat["selection_state"] == ("unreadable", None)
+
+    # 1b: Nonempty selection past 512 and at 50,000 chars MUST NOT raise TypeError or mark unreadable!
+    for off in (700, 50000):
+        doc_state["text"] = ("a" * off) + "selected" + ("z" * 100)
+        doc_state["sel_start"], doc_state["sel_end"] = off, off + 8
+        snap_sel = probe_doc()
+        assert snap_sel["selection_state"][0] == "selected" and snap_sel["selection_state"][1] is not None
+        assert snap_sel["selection_state"][1].startswith(f"{off}:{off + 8}:")
+        assert snap_sel.get("selection_probe_id") == commands.selection_identity("selected")
+        doc_state["sel_start"] = off + 1
+        snap_moved = probe_doc()
+        w_sel = verified_win(selection_state=snap_sel["selection_state"]) | {"selection_probe_id": snap_sel.get("selection_probe_id")}
+        w_moved = verified_win(selection_state=snap_moved["selection_state"]) | {"selection_probe_id": snap_moved.get("selection_probe_id")}
+        assert tool._destination_problem(w_sel, w_moved) == "changed"
+
+    # 1c: Transition at exact 512 chars AND Unicode replacement of selection at 50,000 both succeed!
+    doc_state["text"] = "a" * 512
+    doc_state["sel_start"] = doc_state["sel_end"] = doc_state["caret"] = 512
+    cb = FakeClipboard({2: 987123})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool_512 = make_tool(monkeypatch)
+    browser = {
+        "hwnd": 500,
+        "app_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "title": "Editor - Chrome",
+        "focus": 505,
+        "pid": 300,
+    }
+    monkeypatch.setattr(commands.win32gui, "GetForegroundWindow", lambda: browser["hwnd"])
+    monkeypatch.setattr(commands.win32gui, "GetWindowText", lambda h: browser["title"])
+    monkeypatch.setattr(commands.win32process, "GetWindowThreadProcessId", lambda h: (1, browser["pid"]))
+    monkeypatch.setattr(commands.win32api, "OpenProcess", lambda *a: 123)
+    monkeypatch.setattr(commands.win32process, "GetModuleFileNameEx", lambda *a: browser["app_path"])
+    monkeypatch.setattr(commands, "focus_control", lambda h: browser["focus"])
+    monkeypatch.setattr(commands, "probe_field", lambda focus_hwnd=0: probe_doc())
+
+    def insert_char_512(ch, so_far):
+        s, e = doc_state["sel_start"], doc_state["sel_end"]
+        pos = s if s != e else doc_state["caret"]
+        end = e if s != e else doc_state["caret"]
+        doc_state["text"] = doc_state["text"][:pos] + ch + doc_state["text"][end:]
+        doc_state["caret"] = doc_state["sel_start"] = doc_state["sel_end"] = pos + 1
+
+    si_512 = wire_fake_send_input(monkeypatch, on_batch=insert_char_512)
+    dest_512 = tool_512._front_window()
+    ok_512, info_512 = tool_512._deliver_now_result("word", 500, "dictation", dest=dest_512)
+    assert ok_512 is True and info_512 is None, f"Failed crossing 512 chars: {info_512}"
+    assert si_512.text() == "word"
+    assert doc_state["text"] == ("a" * 512) + "word"
+
+    doc_state["text"] = ("a" * 50000) + "selected" + ("z" * 20)
+    doc_state["sel_start"], doc_state["sel_end"], doc_state["caret"] = 50000, 50008, 50000
+    dest_50k = tool_512._front_window()
+    sel_ctx_50k = dict(dest_50k) | {"selection_id": dest_50k["selection_probe_id"]}
+    assert tool_512._selection_problem(sel_ctx_50k, dest_50k, recopy=False) is None
+    ok_50k, info_50k = tool_512._deliver_now_result("fixed", 500, "dictation", dest=dest_50k)
+    assert ok_50k is True and info_50k is None, f"Failed Unicode replacement at 50000: {info_50k}"
+    assert doc_state["text"] == ("a" * 50000) + "fixed" + ("z" * 20)
+
+    # 1d: Native Edit & UIA collapsed password fields are consistent ("none", None), succeed for ordinary
+    # dictation, and still block nonempty password selections without reading password text!
+    pw_state = {"sel": (3, 3), "text_queried": False}
+
+    class FakePwUser32:
+        def GetClassNameW(self, hwnd, buf, n):
+            buf.value = "Edit"
+            return 4
+
+        def GetWindowLongW(self, hwnd, idx):
+            return 0
+
+        def SendMessageTimeoutW(self, hwnd, msg, wp, lp, flags, timeout, res):
+            if msg == commands._EM_GETSEL:
+                ctypes.cast(wp, ctypes.POINTER(ctypes.c_ulong))[0] = pw_state["sel"][0]
+                ctypes.cast(lp, ctypes.POINTER(ctypes.c_ulong))[0] = pw_state["sel"][1]
+                return 1
+            if msg == commands._EM_GETPASSWORDCHAR:
+                ctypes.cast(res, ctypes.POINTER(ctypes.c_size_t))[0] = 1
+                return 1
+            if msg in (commands._WM_GETTEXTLENGTH, commands._WM_GETTEXT):
+                pw_state["text_queried"] = True
+                return 0
+            return 0
+
+    monkeypatch.setattr(commands.ctypes.windll, "user32", FakePwUser32())
+    native_pw = commands._native_edit_snapshot(20)
+    uia_pw = probe_doc(pw=True)
+    assert native_pw["selection_state"] == ("none", None)
+    assert uia_pw["selection_state"] == ("none", None)
+    assert pw_state["text_queried"] is False, "Must NEVER query password field text"
+
+    wire_fake_clipboard(monkeypatch, FakeClipboard({13: "prev"}))
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win(focus=20, field_id=native_pw["field_id"], selection_state=native_pw["selection_state"]) | {"is_password": True})
+    assert tool._destination_problem(tool._front_window(), tool._front_window()) is None
+    ok_pw, _ = tool._deliver_now_result("pass", 10, "dictation", dest=tool._front_window())
+    assert ok_pw is True
+
+    # Nonempty selection in native password field still blocks cleanly:
+    pw_state["sel"] = (1, 5)
+    native_pw_sel = commands._native_edit_snapshot(20)
+    assert native_pw_sel["selection_state"] == ("selected", None)
+    bad_pw_win = verified_win(focus=20, field_id=native_pw_sel["field_id"], selection_state=native_pw_sel["selection_state"]) | {"is_password": True}
+    assert tool._destination_problem(bad_pw_win, bad_pw_win) == "unchecked"
+
+
+def test_rc5_2_failed_copy_reports_false_through_winhost_ui_api_and_html(monkeypatch):
+    cb = FakeClipboard({2: 888999})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool = make_tool(monkeypatch)
+    host = vt.WinHost(tool)
+    api = ui_api.API(host, vt.CONFIG, lambda cfg, ch: {"saved": True, "toast": "Saved"})
+
+    # 1. Refusing Copy over existing bitmap returns False at every layer and preserves the bitmap!
+    assert host.copy_text("Unsaved history item") is False
+    res = api.call("copy", {"text": "Unsaved history item"})
+    assert res == {"copied": False}, f"api_copy must propagate False rather than reporting copied=True: {res!r}"
+    assert cb.data == {2: 888999}
+    assert cb.empty_calls == 0
+
+    # 2. Succeeding Copy over plain text reports True cleanly:
+    cb_txt = FakeClipboard({13: "Prior plain text"})
+    wire_fake_clipboard(monkeypatch, cb_txt)
+    assert api.call("copy", {"text": "History entry"}) == {"copied": True}
+    assert cb_txt.data.get(13) == "History entry"
+
+    # 3. History UI HTML only displays "Copied" when r && r.copied is truthy:
+    html_text = (APP_DIR / "ui" / "index.html").read_text(encoding="utf-8")
+    m = re.search(r'if \(c\) \{[^\n]*\}', html_text)
+    assert m, "Copy click handler missing in ui/index.html"
+    handler = m.group(0)
+    assert "r && r.copied" in handler or "r?.copied" in handler, (
+        f"ui/index.html must check copied result before showing Copied toast: {handler!r}"
+    )
+    assert '"Copied"' in handler and "Couldn't copy" in handler
+
+    # 4. Blocked dictation with History off preserves existing screenshot when Copy fails and keeps Recovery card open!
+    wire_fake_clipboard(monkeypatch, cb)
+    vt.CONFIG["keep_history"] = False
+    state = {"hwnd": 10}
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win(hwnd=state["hwnd"]))
+    tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+    state["hwnd"] = 20
+    run_jobs(tool)
+    assert tool.cards
+    btns = button_map(tool.cards[-1])
+    assert "Copy" in btns
+    closed = []
+    assert vt._run_card_action(lambda: closed.append(1), btns["Copy"]) is False
+    assert closed == [], "Failed Copy action must keep Recovery card open cleanly"
+    assert cb.data == {2: 888999}
+
+
+def test_rc5_3_stop_ownership_rejects_relative_paths_across_all_four_entry_points(tmp_path):
+    install_dir = tmp_path / "ChirpyRel"
+    py_dir = install_dir / "python"
+    py_dir.mkdir(parents=True)
+    pyw = str(py_dir / "pythonw.exe")
+    py = str(py_dir / "python.exe")
+
+    cases = [
+        (101, "pythonw.exe", pyw, f'"{pyw}" -s -E "{install_dir / "voicetool.py"}" --settings', True),
+        (102, "python.exe", py, f'"{py}" "{install_dir / "light_start.py"}"', True),
+        (301, "pythonw.exe", pyw, f'"{pyw}" -s -E "voicetool.py"', False),
+        (302, "pythonw.exe", pyw, f'"{pyw}" ".\\voicetool.py"', False),
+        (303, "pythonw.exe", pyw, f'"{pyw}" "\\voicetool.py"', False),
+        (304, "pythonw.exe", pyw, f'"{pyw}" "C:voicetool.py"', False),
+    ]
+    cim_rows = ",\n        ".join(
+        "[PSCustomObject]@{{ Name = '{n}'; ProcessId = {pid}; ExecutablePath = '{e}'; CommandLine = '{c}' }}".format(
+            n=n, pid=pid, e=exe.replace("'", "''"), c=cmd.replace("'", "''")
+        )
+        for pid, n, exe, cmd, _ in cases
+    )
+    for fname in ("Stop Chirpy.cmd", "setup.ps1", "chirpy.iss", "uninstall.ps1"):
+        fn_block = _extract_stop_matcher_ps(fname)
+        probe = tmp_path / f"relcheck_{fname.replace(' ', '_').replace('.', '_')}.ps1"
+        probe.write_text(
+            f"""
+$ErrorActionPreference = 'Stop'
+$env:CHIRPY_FOLDER = '{str(install_dir).replace("'", "''")}'
+function Get-CimInstance {{ param($ClassName); return @( {cim_rows} ) }}
+{fn_block}
+$got = @(Invoke-Check '{str(install_dir).replace("'", "''")}' | ForEach-Object {{ $_.ProcessId }})
+ConvertTo-Json -InputObject $got -Compress
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+            capture_output=True, text=True,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert json.loads(res.stdout.strip()) == [101, 102], f"{fname} accepted unresolved relative script path!"
+
+
+def _uia_units(text):
+    """Split text into UIA TextUnit_Character tokens where CRLF is 1 UIA unit returning 2 Python chars."""
+    units = []
+    i = 0
+    while i < len(text):
+        if text[i:i + 2] == "\r\n":
+            units.append("\r\n")
+            i += 2
+        else:
+            units.append(text[i])
+            i += 1
+    return units
+
+
+def test_rc5_4_r3b_crlf_multiline_uia_and_long_selection(monkeypatch):
+    # Realistic Windows 11 Notepad RichEditD2DPT / Chromium multiline CRLF document (>10 lines, >1000 chars)
+    line = "Line item with multiple words and details here.\r\n"
+    crlf_doc = line * 25  # 25 * 50 = 1250 Python chars, 1225 UIA character units
+    doc_state = {"text": crlf_doc, "sel_start": 0, "sel_end": 0, "caret": 0}
+
+    class FakeCrlfUiaRange:
+        def __init__(self, s_unit, e_unit):
+            self.s, self.e = s_unit, e_unit
+
+        def _total(self):
+            return len(_uia_units(doc_state["text"]))
+
+        def clone(self):
+            return FakeCrlfUiaRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            total = self._total()
+            if end_id == 0:
+                nxt = max(0, min(total, self.s + int(count)))
+                delta = nxt - self.s
+                self.s = nxt
+                return delta
+            nxt = max(0, min(total, self.e + int(count)))
+            delta = nxt - self.e
+            self.e = nxt
+            return delta
+
+        def get_text(self, max_len):
+            assert 0 < max_len <= 16385, f"Unbounded get_text: {max_len}"
+            return "".join(_uia_units(doc_state["text"])[self.s:self.e])[:max_len]
+
+        def release(self):
+            pass
+
+    def probe_crlf():
+        return commands._query_uia_focus_from_objs(
+            runtime_id=("uia", "notepad"),
+            is_password=False,
+            is_read_only=False,
+            get_doc_range=lambda: FakeCrlfUiaRange(0, len(_uia_units(doc_state["text"]))),
+            get_sel_ranges=lambda: [FakeCrlfUiaRange(doc_state["sel_start"], doc_state["sel_end"])],
+        )
+
+    # Top (pos=0, >256 chars after caret containing many \r\n), middle (>512 before & >256 after), and end:
+    total_units = len(_uia_units(crlf_doc))
+    for unit_pos in (0, total_units // 2, total_units):
+        doc_state["caret"] = doc_state["sel_start"] = doc_state["sel_end"] = unit_pos
+        snap = probe_crlf()
+        assert snap["selection_state"][0] == "none" and snap["selection_state"][1] is not None, (
+            f"CRLF UIA probe failed closed at unit_pos={unit_pos}: {snap!r}"
+        )
+        assert snap.get("caret_window") is not None
+
+    # Selection past char 512 (offset ~600 UIA units with CRLF before it) works cleanly without TypeError:
+    doc_state["sel_start"], doc_state["sel_end"] = 600, 610
+    sel_snap = probe_crlf()
+    assert sel_snap["selection_state"][0] == "selected" and sel_snap["selection_state"][1] is not None
+
+    # Dictating 20 newlines + words in middle of CRLF doc via Unicode fallback (screenshot on clipboard):
+    doc_state["caret"] = doc_state["sel_start"] = doc_state["sel_end"] = total_units // 2
+    cb = FakeClipboard({2: 444555})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool = make_tool(monkeypatch)
+    notepad = {
+        "hwnd": 600,
+        "app_path": "C:\\Windows\\System32\\notepad.exe",
+        "title": "Notes.txt - Notepad",
+        "focus": 605,
+        "pid": 400,
+    }
+    monkeypatch.setattr(commands.win32gui, "GetForegroundWindow", lambda: notepad["hwnd"])
+    monkeypatch.setattr(commands.win32gui, "GetWindowText", lambda h: notepad["title"])
+    monkeypatch.setattr(commands.win32process, "GetWindowThreadProcessId", lambda h: (1, notepad["pid"]))
+    monkeypatch.setattr(commands.win32api, "OpenProcess", lambda *a: 123)
+    monkeypatch.setattr(commands.win32process, "GetModuleFileNameEx", lambda *a: notepad["app_path"])
+    monkeypatch.setattr(commands, "focus_control", lambda h: notepad["focus"])
+    monkeypatch.setattr(commands, "probe_field", lambda focus_hwnd=0: probe_crlf())
+
+    def insert_crlf_batch(chunk, so_far):
+        units = _uia_units(doc_state["text"])
+        pos = doc_state["caret"]
+        # Real Windows Notepad converts Enter (\n) to \r\n (1 UIA unit)!
+        inserted = ["\r\n" if ch == "\n" else ch for ch in chunk]
+        doc_state["text"] = "".join(units[:pos] + inserted + units[pos:])
+        doc_state["caret"] = doc_state["sel_start"] = doc_state["sel_end"] = pos + len(inserted)
+
+    si = wire_fake_send_input(monkeypatch, on_batch=insert_crlf_batch)
+    payload = ("Alpha line\n" * 18) + "Final line."
+    dest = tool._front_window()
+    ok, info = tool._deliver_now_result(payload, 600, "dictation", dest=dest)
+    assert ok is True and info is None, f"CRLF multiline Unicode delivery failed: {info}"
+    assert si.text() == payload

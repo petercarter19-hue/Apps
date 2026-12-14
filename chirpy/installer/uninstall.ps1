@@ -385,8 +385,9 @@ function Get-OwnedChirpyProcesses([string]$baseDir) {
             break
         }
         if (-not $scriptArg) { return $false }
+        if (($scriptArg -notmatch '^[A-Za-z]:[\\/]') -and (-not $scriptArg.StartsWith(([string][char]92) + [char]92))) { return $false }
         try {
-            $cand = if ([IO.Path]::IsPathRooted($scriptArg)) { [IO.Path]::GetFullPath($scriptArg) } else { [IO.Path]::GetFullPath((Join-Path $installNorm $scriptArg)) }
+            $cand = [IO.Path]::GetFullPath($scriptArg)
             return (($cand -ieq ($installNorm + '\voicetool.py')) -or ($cand -ieq ($installNorm + '\light_start.py')))
         } catch { return $false }
     }

@@ -364,7 +364,7 @@ function itemHTML(r) {
     <div><button class="btn ghost small" data-copy="${esc(r.text)}">Copy</button></div></div>`;
 }
 document.addEventListener("click", e => {
-  const c = e.target.closest("[data-copy]"); if (c) { call("copy", { text: c.dataset.copy }).then(() => toast("Copied")); }
+  const c = e.target.closest("[data-copy]"); if (c) { call("copy", { text: c.dataset.copy }).then(r => toast(r && r.copied ? "Copied" : "Couldn't copy")); }
   const o = e.target.closest("[data-open]"); if (o) { call("open", { what: o.dataset.open }).then(r => r.opened === false && toast("Nothing learned yet")); }
 });
 

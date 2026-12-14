@@ -28,6 +28,7 @@ NO_COPY_APPS = {"windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", 
 SELECTION_LIMIT = 12000
 _UIA_CARET_LEFT = 512
 _UIA_CARET_RIGHT = 256
+_UIA_OFFSET_CAP = 65536
 _UIA_MAX_RAW_CHARS = 16384
 
 _SMTO_ABORTIFHUNG = 0x0002
@@ -202,6 +203,31 @@ def _short_u16_hash(text):
     return len(raw) // 2, hashlib.sha256(raw).hexdigest()[:12]
 
 
+def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
+    if doc_rng is None:
+        return None
+    clone = rng.clone()
+    if clone is None:
+        return None
+    try:
+        if is_backward:
+            clone.move_endpoint_by_range(1, rng, end_id)
+            moved = clone.move_endpoint_by_unit(0, 0, -(_UIA_OFFSET_CAP + 1))
+            if moved < -_UIA_OFFSET_CAP or clone.compare_endpoints(0, doc_rng, 0) != 0:
+                return None
+            return abs(moved)
+        clone.move_endpoint_by_range(0, rng, end_id)
+        moved = clone.move_endpoint_by_unit(1, 0, _UIA_OFFSET_CAP + 1)
+        if moved > _UIA_OFFSET_CAP or clone.compare_endpoints(1, doc_rng, 1) != 0:
+            return None
+        return moved
+    except Exception:
+        return None
+    finally:
+        if hasattr(clone, "release"):
+            clone.release()
+
+
 def _read_bounded_window_side(rng, is_left):
     clone = rng.clone()
     if clone is None:
@@ -218,9 +244,11 @@ def _read_bounded_window_side(rng, is_left):
             moved = clone.move_endpoint_by_unit(1, 0, limit + 1)
             if moved > limit:
                 clone.move_endpoint_by_unit(1, 0, -1)
-        txt = clone.get_text(limit + 1)
-        if txt is None or len(txt) > limit:
+        read_cap = limit * 4 + 16
+        txt = clone.get_text(read_cap)
+        if txt is None or len(txt) >= read_cap:
             return None
+        txt = txt[-limit:] if is_left else txt[:limit]
         return moved, txt
     except Exception:
         return None
@@ -282,13 +310,12 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                     sigs.append(None)
                     continue
                 if hasattr(rng, "move_endpoint_by_unit"):
+                    lo = _measure_bounded_offset(rng, 0, doc_rng, is_backward=True)
                     left_win = _read_bounded_window_side(rng, is_left=True)
-                    if left_win is None:
+                    if lo is None or left_win is None:
                         sigs.append(None)
                         continue
-                    moved_back, prefix_txt = left_win
-                    _, p_hash = _short_u16_hash(prefix_txt)
-                    lo = abs(moved_back) if abs(moved_back) <= _UIA_CARET_LEFT else f"w{abs(moved_back)}"
+                    _, p_hash = _short_u16_hash(left_win[1])
                 else:
                     if doc_rng is None:
                         sigs.append(None)
@@ -320,25 +347,19 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
             if out.get("is_password"):
                 out["selection_state"] = ("none", None)
             elif first_collapsed is not None and hasattr(first_collapsed, "move_endpoint_by_unit"):
+                pos = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=True)
+                end_rem = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=False)
                 left_win = _read_bounded_window_side(first_collapsed, is_left=True)
                 right_win = _read_bounded_window_side(first_collapsed, is_left=False)
-                if left_win is None or right_win is None:
+                if pos is None or end_rem is None or left_win is None or right_win is None:
                     out["selection_state"] = ("unreadable", None)
                 else:
-                    moved_back, left_txt = left_win
-                    moved_fwd, right_txt = right_win
-                    if abs(moved_back) <= _UIA_CARET_LEFT and moved_fwd <= _UIA_CARET_RIGHT:
-                        pos, p_hash = _short_u16_hash(left_txt)
-                        doc_len, d_hash = _short_u16_hash(left_txt + right_txt)
-                        out["selection_state"] = ("none", f"caret:{pos}:{doc_len}:{p_hash}:{d_hash}")
-                    else:
-                        l_len, l_hash = _short_u16_hash(left_txt)
-                        r_len, r_hash = _short_u16_hash(right_txt)
-                        out["selection_state"] = (
-                            "none",
-                            f"window:{abs(moved_back)}:{moved_fwd}:{l_len}:{l_hash}:{r_len}:{r_hash}",
-                        )
-                        out["caret_window"] = (left_txt, right_txt)
+                    _, left_txt = left_win
+                    _, right_txt = right_win
+                    _, l_hash = _short_u16_hash(left_txt)
+                    _, r_hash = _short_u16_hash(right_txt)
+                    out["selection_state"] = ("none", f"caret:{pos}:{pos + end_rem}:{l_hash}:{r_hash}")
+                    out["caret_window"] = (left_txt, right_txt)
             elif first_collapsed is not None and doc_rng is not None:
                 prefix_rng = doc_rng.clone()
                 if prefix_rng is None:
@@ -554,7 +575,7 @@ def _native_edit_snapshot(focus_hwnd):
         lo, hi = min(s, e), max(s, e)
         if is_pw:
             if lo == hi:
-                return {"field_id": field_id, "selection_state": ("none", f"caret:{lo}"), "is_password": True, "is_read_only": is_ro}
+                return {"field_id": field_id, "selection_state": ("none", None), "is_password": True, "is_read_only": is_ro}
             return {"field_id": field_id, "selection_state": ("selected", None), "is_password": True, "is_read_only": is_ro}
         len_res = ctypes.c_size_t()
         if not send(wintypes.HWND(focus_hwnd), _WM_GETTEXTLENGTH, 0, 0,

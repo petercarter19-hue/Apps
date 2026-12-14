@@ -2274,15 +2274,13 @@ class VoiceTool:
             kind, tok = sel_state
             if not isinstance(tok, str):
                 return None
-            if kind == "none" and tok.startswith("window:"):
-                win_ctx = (probe_dict or {}).get("caret_window")
-                if (isinstance(win_ctx, tuple) and len(win_ctx) == 2
-                        and isinstance(win_ctx[0], str) and isinstance(win_ctx[1], str)):
-                    return ("window", win_ctx)
-                return None
             if kind == "none" and tok.startswith("caret:"):
                 parts = tok.split(":")
                 if len(parts) >= 2 and parts[1].isdigit():
+                    win_ctx = (probe_dict or {}).get("caret_window")
+                    if (isinstance(win_ctx, tuple) and len(win_ctx) == 2
+                            and isinstance(win_ctx[0], str) and isinstance(win_ctx[1], str)):
+                        return ("strict_win", int(parts[1]), win_ctx)
                     return ("strict", int(parts[1]))
             if kind == "selected" and ":" in tok:
                 parts = tok.split(":")
@@ -2295,7 +2293,8 @@ class VoiceTool:
             return None
 
         base_caret = _parse_caret(baseline.get("selection_state"), baseline) if baseline else None
-        last_seen_caret = [base_caret[1] if (base_caret is not None and base_caret[0] != "window") else 0]
+        last_seen_caret = [base_caret[1] if base_caret is not None else 0]
+        last_seen_win_k = [0]
 
         def _can_continue_typing(so_far=""):
             if self._quitting or self._triggers_or_modifiers_held():
@@ -2329,11 +2328,19 @@ class VoiceTool:
                     now_caret = _parse_caret(sel_after, now)
                     if now_caret is None:
                         return False
-                    if base_caret[0] == "window":
-                        if now_caret[0] != "window":
-                            return False
-                        base_left, base_right = base_caret[1]
-                        now_left, now_right = now_caret[1]
+                    u16_lf = len(so_far.encode("utf-16-le", "surrogatepass")) // 2
+                    u16_crlf = len(so_far.replace("\n", "\r\n").encode("utf-16-le", "surrogatepass")) // 2
+                    min_emitted = len(so_far)
+                    max_emitted = max(u16_lf, u16_crlf, len(so_far))
+                    max_allowed = base_caret[1] + max_emitted
+                    if now_caret[1] < last_seen_caret[0] or now_caret[1] > max_allowed:
+                        return False
+                    last_seen_caret[0] = now_caret[1]
+                    if min_emitted - (now_caret[1] - base_caret[1]) > 16:
+                        return False
+                    if base_caret[0] == "strict_win" and now_caret[0] == "strict_win":
+                        base_left, base_right = base_caret[2]
+                        now_left, now_right = now_caret[2]
                         if now_right != base_right:
                             return False
                         variants = [so_far]
@@ -2342,28 +2349,16 @@ class VoiceTool:
                             variants.append(crlf)
                         matched_k = None
                         for var in variants:
-                            lo_k = max(last_seen_caret[0], len(var) - 16)
+                            lo_k = max(last_seen_win_k[0], len(var) - 16)
                             for k in range(len(var), lo_k - 1, -1):
-                                if (base_left + var[:k])[-512:] == now_left:
+                                if (base_left + var[:k])[-commands._UIA_CARET_LEFT:] == now_left:
                                     matched_k = k
                                     break
                             if matched_k is not None:
                                 break
                         if matched_k is None:
                             return False
-                        last_seen_caret[0] = max(last_seen_caret[0], matched_k)
-                    else:
-                        if now_caret[0] == "window":
-                            return False
-                        u16_lf = len(so_far.encode("utf-16-le", "surrogatepass")) // 2
-                        u16_crlf = len(so_far.replace("\n", "\r\n").encode("utf-16-le", "surrogatepass")) // 2
-                        max_emitted = max(u16_lf, u16_crlf, len(so_far))
-                        max_allowed = base_caret[1] + max_emitted
-                        if now_caret[1] < last_seen_caret[0] or now_caret[1] > max_allowed:
-                            return False
-                        last_seen_caret[0] = now_caret[1]
-                        if max_emitted - (now_caret[1] - base_caret[1]) > 16:
-                            return False
+                        last_seen_win_k[0] = max(last_seen_win_k[0], matched_k)
             return True
 
         _can_continue_typing._accepts_so_far = True
@@ -2583,7 +2578,7 @@ class WinHost:
         os.startfile(str(path))
 
     def copy_text(self, text):
-        set_clipboard_text(text)
+        return bool(set_clipboard_text(text))
 
     def quit(self):
         self.tool.ui.put(self.tool._quit)
