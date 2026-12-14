@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.Security.Cryptography;
 using System.Windows;
 using PhotoTwins.Core.Native;
@@ -46,22 +47,59 @@ public sealed class UndoRowVm : ObservableObject
 }
 
 /// <summary>One removal action (a click on "Remove the others", "Remove all exact copies" or "Remove all same-photo copies") and the photos it removed.</summary>
-public sealed class UndoActionVm
+public sealed class UndoActionVm : ObservableObject
 {
     /// <summary>A very large removal lists only its first photos on screen (so the window stays quick); "Put back all" still restores every one.</summary>
     public const int ShownRows = 200;
+    private readonly ObservableCollection<UndoRowVm> _rows;
 
     public UndoActionVm(string header, IReadOnlyList<UndoRowVm> allRows, RelayCommand putBackAll)
     {
-        Header = header; AllRows = allRows; Rows = allRows.Take(ShownRows).ToList(); PutBackAllCommand = putBackAll;
+        Header = header;
+        AllRows = allRows;
+        _rows = new ObservableCollection<UndoRowVm>(allRows.Take(ShownRows));
+        PutBackAllCommand = putBackAll;
+        ShowMoreCommand = new RelayCommand(ShowMore, () => HiddenCount > 0);
     }
     public string Header { get; }
     public IReadOnlyList<UndoRowVm> AllRows { get; }
-    public IReadOnlyList<UndoRowVm> Rows { get; }
+    public IReadOnlyList<UndoRowVm> Rows => _rows;
     public RelayCommand PutBackAllCommand { get; }
-    public Visibility PutBackAllVisibility => AllRows.Count(r => r.CanPutBack) > 1 ? Visibility.Visible : Visibility.Collapsed;
-    public string MoreText => AllRows.Count > ShownRows ? $"…and {AllRows.Count - ShownRows:N0} more. \"Put back all\" puts every one of them back." : "";
-    public Visibility MoreVisibility => AllRows.Count > ShownRows ? Visibility.Visible : Visibility.Collapsed;
+    public RelayCommand ShowMoreCommand { get; }
+    private int HiddenCount => AllRows.Count - _rows.Count;
+    private int HiddenToPutBack => AllRows.Skip(_rows.Count).Count(r => r.CanPutBack);
+    public Visibility PutBackAllVisibility => AllRows.Count(r => r.CanPutBack) > 1 || HiddenToPutBack > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public string MoreText
+    {
+        get
+        {
+            int hidden = HiddenCount;
+            if (hidden <= 0) return "";
+            int recoverable = HiddenToPutBack;
+            if (recoverable == 0) return $"…and {hidden:N0} more.";
+            if (recoverable == hidden) return $"…and {hidden:N0} more. \"Put back all\" puts every one of them back.";
+            return $"…and {hidden:N0} more ({recoverable:N0} can still be put back).";
+        }
+    }
+    public Visibility MoreVisibility => HiddenCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+    private void ShowMore()
+    {
+        int next = Math.Min(ShownRows, HiddenCount);
+        if (next <= 0) return;
+        int start = _rows.Count;
+        for (int i = 0; i < next; i++) _rows.Add(AllRows[start + i]);
+        Changed();
+    }
+
+    public void Changed()
+    {
+        Raise(nameof(PutBackAllVisibility));
+        Raise(nameof(MoreText));
+        Raise(nameof(MoreVisibility));
+        PutBackAllCommand.Changed();
+        ShowMoreCommand.Changed();
+    }
 }
 
 /// <summary>What happened on the main screen when photos were put back.</summary>
@@ -110,14 +148,28 @@ public sealed class UndoViewModel : ObservableObject
         var entries = _s.Journal.Entries().Where(e => e.Status is EntryStatus.Done or EntryStatus.Restored or EntryStatus.Gone or EntryStatus.Unknown).ToList();
         var actions = entries.GroupBy(e => e.ActionId).Select(g => new { g, when = g.Min(e => e.TimeLocal) }).OrderByDescending(x => x.when).Select(x =>
         {
-            var rows = x.g.Select(e => new UndoRowVm(e, this)).ToList();
-            var removed = x.g.Count(e => e.Status != EntryStatus.Unknown);
-            var header = $"{x.when:MMM d, yyyy h:mm tt} · {Format.Plural(x.g.Count(), "photo", "photos")} removed ({Format.Size(x.g.Sum(e => e.Size))})";
+            // Keep unresolved Unknown rows first, then still-recoverable rows, then settled rows so neither Unknown nor Done items are trapped past row 200.
+            var rows = x.g.Select(e => new UndoRowVm(e, this))
+                .OrderBy(r => r.Entry.Status == EntryStatus.Unknown ? 0 : r.CanPutBack ? 1 : 2)
+                .ToList();
+            var confirmed = x.g.Where(e => e.Status != EntryStatus.Unknown).ToList();
+            int unknown = x.g.Count() - confirmed.Count;
+            var header = $"{x.when:MMM d, yyyy h:mm tt} · {FormatBatchSummary(confirmed, unknown)}";
             var putAll = new RelayCommand(() => _ = PutBackAllAsync(rows), () => !IsBusy && rows.Any(r => r.CanPutBack));
             return new UndoActionVm(header, rows, putAll);
         }).ToList();
         Actions = actions;
         if (_s.Journal.LoadProblem != null && _message.Length == 0) Message = _s.Journal.LoadProblem;
+    }
+
+    private static string FormatBatchSummary(IReadOnlyList<JournalEntry> confirmed, int unknown)
+    {
+        var parts = new List<string>();
+        if (confirmed.Count > 0)
+            parts.Add($"{Format.Plural(confirmed.Count, "photo", "photos")} removed ({Format.Size(confirmed.Sum(e => e.Size))})");
+        if (unknown > 0)
+            parts.Add($"{unknown:N0} couldn't be checked");
+        return string.Join(" · ", parts);
     }
 
     /// <summary>
@@ -207,8 +259,8 @@ public sealed class UndoViewModel : ObservableObject
         finally
         {
             IsBusy = false;
-            foreach (var a in _actions) a.PutBackAllCommand.Changed();
-            foreach (var r in _actions.SelectMany(a => a.Rows)) r.PutBackCommand.Changed();   // (only the rows on screen need their button refreshed)
+            foreach (var a in _actions) a.Changed();
+            foreach (var r in _actions.SelectMany(a => a.AllRows)) r.PutBackCommand.Changed();
             completion.TrySetResult();
         }
     }

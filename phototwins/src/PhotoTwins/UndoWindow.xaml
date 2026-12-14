@@ -4,5 +4,10 @@
         xmlns:local="clr-namespace:PhotoTwins"
         Title="Undo · photos PhotoTwins removed" Width="940" Height="700" MinWidth="620" MinHeight="400"
         WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
-    <local:UndoView x:Name="View"/>
+    <ScrollViewer x:Name="ViewportScroller"
+                  HorizontalScrollBarVisibility="Disabled"
+                  VerticalScrollBarVisibility="Disabled"
+                  Focusable="False">
+        <local:UndoView x:Name="View"/>
+    </ScrollViewer>
 </Window>

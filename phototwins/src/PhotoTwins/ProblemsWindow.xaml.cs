@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Windows;
+using System.Windows.Controls;
 using PhotoTwins.Core.Logging;
 using PhotoTwins.Core.Removal;
 using PhotoTwins.Core.Scanning;
@@ -9,12 +10,15 @@ namespace PhotoTwins;
 public partial class ProblemsWindow : Window
 {
     private readonly AppLog _log;
+    internal WindowClampAdapter FitAdapter { get; }
+    internal ScrollViewer ViewportScrollerControl => ViewportScroller;
 
     public ProblemsWindow(ScanResult result, AppLog log)
     {
         _log = log;
         InitializeComponent();
         Glass.Apply(this);
+        FitAdapter = new WindowClampAdapter(this, WindowFitSpecs.Problems, ViewportScroller, ContentRoot);
         IntroText.Text = "Nothing here was changed. Each line says why a photo or folder was not included in the scan. The same list is saved in the log.";
         ProblemsHeading.Text = result.Problems.Count > 0 ? $"Couldn't read {Format.Plural(result.Problems.Count, "photo", "photos")}" : "Every photo found could be read.";
         ProblemsItems.ItemsSource = result.Problems;
@@ -28,6 +32,7 @@ public partial class ProblemsWindow : Window
         _log = log;
         InitializeComponent();
         Glass.Apply(this);
+        FitAdapter = new WindowClampAdapter(this, WindowFitSpecs.Problems, ViewportScroller, ContentRoot);
         Title = "What couldn't be removed";
         IntroText.Text = "These photos were NOT removed. Each line says why. Everything else that was removed can be put back from Undo. The same list is saved in the log.";
         ProblemsHeading.Text = removal.Failed.Count > 0 ? $"Couldn't remove {Format.Plural(removal.Failed.Count, "photo", "photos")}" : "";
@@ -43,4 +48,7 @@ public partial class ProblemsWindow : Window
     }
 
     private void OnClose(object sender, RoutedEventArgs e) => Close();
+
+    internal void ApplyWorkAreaForTest(Rect workArea, double? windowWidth = null, double? windowHeight = null) =>
+        FitAdapter.ApplyWorkAreaForTest(workArea, windowWidth, windowHeight);
 }

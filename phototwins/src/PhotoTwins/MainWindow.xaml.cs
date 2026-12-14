@@ -1,20 +1,29 @@
 using System.ComponentModel;
 using System.Windows;
+using System.Windows.Controls;
 
 namespace PhotoTwins;
 
 public partial class MainWindow : Window
 {
     private readonly MainViewModel _vm;
+    internal WindowClampAdapter FitAdapter { get; }
+    internal ScrollViewer ViewportScrollerControl => ViewportScroller;
     private bool _closingAfterStop;
 
-    public MainWindow(MainViewModel vm)
+    public MainWindow(MainViewModel vm) : this(vm, null, null) { }
+
+    internal MainWindow(MainViewModel vm, Func<Rect>? workAreaProvider, IDisplaySettingsEvents? displayEvents = null)
     {
         _vm = vm;
         InitializeComponent();
         Glass.Apply(this, hero: true);
         View.DataContext = vm;
+        FitAdapter = new WindowClampAdapter(this, WindowFitSpecs.Main, ViewportScroller, View, workAreaProvider, displayEvents);
     }
+
+    internal void ApplyWorkAreaForTest(Rect workArea, double? windowWidth = null, double? windowHeight = null) =>
+        FitAdapter.ApplyWorkAreaForTest(workArea, windowWidth, windowHeight);
 
     /// <summary>Closing mid-scan stops it and saves what's done first, so the next launch can continue.</summary>
     protected override async void OnClosing(CancelEventArgs e)

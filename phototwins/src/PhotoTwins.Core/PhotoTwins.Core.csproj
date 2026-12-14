@@ -5,6 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <RootNamespace>PhotoTwins.Core</RootNamespace>
+    <Version>1.0.1</Version>
+    <Company>Pete Carter</Company>
+    <Copyright>Copyright (c) 2026 Pete Carter</Copyright>
+    <!-- No debug symbols or local folder paths inside the published binaries -->
+    <DebugType>none</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
   </PropertyGroup>
 
   <ItemGroup>

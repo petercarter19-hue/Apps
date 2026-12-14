@@ -37,8 +37,16 @@
                         <Button Grid.Column="1" Content="Put back all" Command="{Binding PutBackAllCommand}" Visibility="{Binding PutBackAllVisibility}" Padding="14,6"/>
                     </Grid>
                     <ItemsControl ItemsSource="{Binding Rows}" ItemTemplate="{StaticResource RowTemplate}" Focusable="False"/>
-                    <TextBlock Text="{Binding MoreText}" Visibility="{Binding MoreVisibility}" TextWrapping="Wrap" Margin="0,4,0,0"
-                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                    <Grid Visibility="{Binding MoreVisibility}" Margin="0,4,0,0">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="{Binding MoreText}" TextWrapping="Wrap" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <Button Grid.Column="1" Content="Show more" Command="{Binding ShowMoreCommand}" Style="{DynamicResource LinkButton}"
+                                Margin="12,0,0,0" VerticalAlignment="Center"/>
+                    </Grid>
                 </StackPanel>
             </ContentControl>
         </DataTemplate>
