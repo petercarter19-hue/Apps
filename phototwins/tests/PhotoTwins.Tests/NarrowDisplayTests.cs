@@ -216,18 +216,10 @@ public class NarrowDisplayTests
     }
 
     [Fact]
-    public void Mixed_Dpi_Monitor_Transition_Uses_Target_Monitor_Dpi_Over_Stale_Window_Dpi()
+    public void PhysicalWorkAreaToDips_Converts_Using_Specified_Dpi_Scale_And_Guards_NonPositive()
     {
-        var (sx, sy) = WindowFit.ResolveMonitorDpiScale(0, monitorDpiX: 144, monitorDpiY: 144, new DpiScale(1.0, 1.0));
-        Assert.Equal(1.5, sx, precision: 3);
-        Assert.Equal(1.5, sy, precision: 3);
-
-        var dips = WindowFit.PhysicalWorkAreaToDips(0, 0, 1920, 1080, sx, sy);
-        Assert.Equal(new Rect(0, 0, 1280, 720), dips);
-
-        var (fallbackX, fallbackY) = WindowFit.ResolveMonitorDpiScale(unchecked((int)0x80070057), 0, 0, new DpiScale(1.25, 1.25));
-        Assert.Equal(1.25, fallbackX, precision: 3);
-        Assert.Equal(1.25, fallbackY, precision: 3);
+        Assert.Equal(new Rect(0, 0, 1280, 720), WindowFit.PhysicalWorkAreaToDips(0, 0, 1920, 1080, 1.5, 1.5));
+        Assert.Equal(new Rect(1920, 0, 3840, 2160), WindowFit.PhysicalWorkAreaToDips(1920, 0, 5760, 2160, 0, -1));
     }
 
     [Fact]
@@ -331,14 +323,15 @@ public class NarrowDisplayTests
             WpfHost.DoEvents();
             host.UpdateLayout();
 
-            var putBack = FindButtonByPrefix(view, "Put back");
-            var putBackAll = FindButtonByPrefix(view, "Put back all");
-            var showMore = FindButtonByPrefix(view, "Show more");
-            var close = FindButtonByPrefix(view, "Close");
+            var putBack = FindExactButton(view, "Put back");
+            var putBackAll = FindExactButton(view, "Put back all");
+            var showMore = FindExactButton(view, "Show more");
+            var close = FindExactButton(view, "Close");
             Assert.NotNull(putBack);
             Assert.NotNull(putBackAll);
             Assert.NotNull(showMore);
             Assert.NotNull(close);
+            Assert.NotSame(putBack, putBackAll);
 
             foreach (var btn in new[] { putBack!, putBackAll!, showMore!, close! })
             {
@@ -557,6 +550,78 @@ public class NarrowDisplayTests
         });
     }
 
+    [Fact]
+    public async Task Mixed_Dpi_LocationChanged_Before_DpiChanged_Uses_Active_Window_Dpi_Then_Settles_Without_Loops()
+    {
+        using var e = new Step3Env("narrow-mixed-dpi-transform");
+        e.Identical(105, "a.jpg", "b.jpg");
+        await e.ScanAsync();
+
+        // Simulate PerMonitorV2 move from 100% (1.0) Monitor A to 200% (2.0) Monitor B (physical rcWork 1920..5760).
+        // Before DpiChanged arrives, WPF's active transform is still 1.0, so converting rcWork with active DPI 1.0
+        // keeps Left=1920 -> physical 1920 (Monitor B), instead of Left=960 -> physical 960 (bounced onto Monitor A).
+        var targetPhysicalLeft = 1920;
+        var areaInActiveDips = WindowFit.PhysicalWorkAreaToDips(targetPhysicalLeft, 0, 5760, 2160, 1.0, 1.0);
+        var fitPreDpi = WindowFit.FitWindow(WindowFitSpecs.Main, areaInActiveDips, 1280, 860, 1920, 0);
+        Assert.Equal(1920, fitPreDpi.Left);
+
+        // Reverse: 200% (2.0) Monitor B -> 100% (1.0) Monitor A (physical rcWork 3840..5760) while active DPI is still 2.0:
+        // Active DPI 2.0 -> Left=1920 DIPs -> WPF renders at 1920*2.0 = 3840 physical px (on Monitor A, not 7680 off-screen).
+        var areaReverseActive = WindowFit.PhysicalWorkAreaToDips(3840, 0, 5760, 1080, 2.0, 2.0);
+        var fitReversePreDpi = WindowFit.FitWindow(WindowFitSpecs.Main, areaReverseActive, 1280, 860, 1920, 0);
+        Assert.Equal(1920, fitReversePreDpi.Left);
+
+        // Once WPF updates DPI via DpiChanged(2.0), WindowFit settles onto Monitor B DIPs (960, 0, 1920, 1080) with no loop.
+        var events = new TestDisplaySettingsEvents();
+        var currentWorkArea = areaInActiveDips;
+        WpfHost.Run(() =>
+        {
+            int applyCount = 0;
+            var win = new MainWindow(e.Vm, () => { applyCount++; return currentWorkArea; }, events) { Left = 1920, Top = 0 };
+            win.ApplyWorkAreaForTest(currentWorkArea);
+            Assert.Equal(1920, win.Left);
+
+            currentWorkArea = WindowFit.PhysicalWorkAreaToDips(1920, 0, 5760, 2160, 2.0, 2.0);
+            win.FitAdapter.OnDpiChangedForTest(new DpiScale(2.0, 2.0));
+            Assert.Equal(1600, win.Left);
+            Assert.Equal(1280, win.Width);
+            Assert.True(win.Left >= currentWorkArea.Left && win.Left + win.Width <= currentWorkArea.Right);
+
+            // Repeated LocationChanged on the same settled monitor does not re-fit or loop.
+            int beforeLoc = applyCount;
+            win.FitAdapter.OnLocationChangedForTest();
+            Assert.Equal(beforeLoc + 1, applyCount);
+            Assert.Equal(1600, win.Left);
+            win.Close();
+        });
+    }
+
+    [Fact]
+    public void ConfirmWindow_SizeToContent_Bottom_Reclamps_Inside_Short_WorkArea_Without_Clipping_Buttons()
+    {
+        WpfHost.Run(() =>
+        {
+            var req = new ConfirmRequest(
+                "Remove extra shared copies?",
+                "Long wrapped detail text.",
+                "Remove extra copies",
+                "Keep all shared copies",
+                "Cancel",
+                DialogChoice.Cancel);
+            var win = new ConfirmWindow(req) { Left = 50, Top = 260 };
+            // On initial fit before ActualHeight > 0, FitWindow assumes MinHeight=180 so Top=260 fits inside Bottom=460.
+            // Once SizeToContent expands ActualHeight to 300 (> 460 - 260), post-layout re-clamping must move Top <= 160.
+            win.ApplyWorkAreaForTest(new Rect(0, 0, 800, 460));
+            Assert.Equal(260, win.Top);
+
+            win.FitAdapter.ReclampSizeToContentForTest(actualWidth: 640, actualHeight: 300);
+            Assert.True(win.Top <= 160.5, $"Expected Top <= 160 so bottom buttons stay inside 460px work area, got Top={win.Top:0.0}.");
+            Assert.True(win.Top >= 0);
+
+            win.Close();
+        });
+    }
+
     private sealed class TestDisplaySettingsEvents : IDisplaySettingsEvents
     {
         private EventHandler? _changed;
@@ -569,6 +634,15 @@ public class NarrowDisplayTests
         }
 
         public void Raise() => _changed?.Invoke(this, EventArgs.Empty);
+    }
+
+    private static Button? FindExactButton(DependencyObject root, string exactText)
+    {
+        if (root is Button b && b.Content is string s && string.Equals(s, exactText, StringComparison.Ordinal) && b.Visibility == Visibility.Visible) return b;
+        int n = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < n; i++)
+            if (FindExactButton(VisualTreeHelper.GetChild(root, i), exactText) is { } found) return found;
+        return null;
     }
 
     private static Button? FindButtonByPrefix(DependencyObject root, string prefix)

@@ -11,7 +11,7 @@ When built or published for Windows x64, PhotoTwins depends on the third-party l
 | `Magick.NET-Q8-x64` (direct) | 15.0.0 | Dirk Lemstra · Copyright 2013-2026 Dirk Lemstra | `Apache-2.0` | `runtimes\win-x64\native\Magick.Native-Q8-x64.dll`; `Notice.txt` (reproduced below) |
 | `Magick.NET.Core` (transitive) | 15.0.0 | Dirk Lemstra · Copyright 2013-2026 Dirk Lemstra | `Apache-2.0` | `Copyright.txt` (reproduced below) |
 | `MetadataExtractor` (direct) | 2.9.3 | Drew Noakes · Copyright Drew Noakes 2002-2026 | `Apache-2.0` | None; no separate license file in `.nupkg` |
-| `XmpCore` (transitive via `MetadataExtractor`) | 6.1.10.1 | Drew Noakes · Copyright 2015-2021 | `licenseUrl`: [BSD license identified by XmpCore](https://github.com/drewnoakes/xmp-core-dotnet/tree/6.1.10.1#license) | None; no bundled license text file in `.nupkg` |
+| `XmpCore` (transitive via `MetadataExtractor`) | 6.1.10.1 | Drew Noakes · Copyright 2015-2021 | `.nuspec` `licenseUrl`: `https://www.adobe.com/devnet/xmp/library/eula-xmp-library-java.html` (no SPDX expression); upstream repo identifies Adobe XMP SDK BSD 3-Clause | None; no bundled license text file in `.nupkg` |
 | `Microsoft.Data.Sqlite` (direct) | 10.0.12 | Microsoft · © Microsoft Corporation. All rights reserved. | `MIT` | None (metapackage); no separate license file in `.nupkg` |
 | `Microsoft.Data.Sqlite.Core` (transitive) | 10.0.12 | Microsoft · © Microsoft Corporation. All rights reserved. | `MIT` | None; no separate license file in `.nupkg` |
 | `SQLitePCLRaw.bundle_e_sqlite3` (transitive) | 2.1.12 | Eric Sink · Copyright 2014-2024 SourceGear, LLC | `Apache-2.0` | None; no separate license file in `.nupkg` |
@@ -29,7 +29,7 @@ The complete text of `Magick.NET.Core 15.0.0` `Copyright.txt` and `Magick.NET-Q8
 
 ## XmpCore and the Adobe XMP SDK
 
-[XmpCore 6.1.10.1](https://github.com/drewnoakes/xmp-core-dotnet/tree/6.1.10.1#license) identifies the BSD license of the [Adobe XMP SDK](https://github.com/adobe/XMP-Toolkit-SDK/blob/main/LICENSE) as its license. The port includes code from Adobe Systems Incorporated, copyright 2006–2007. XmpCore package copyright 2015–2021.
+Restored package metadata (`xmpcore.nuspec:8`, no SPDX expression and no bundled license file) declares `licenseUrl` `https://www.adobe.com/devnet/xmp/library/eula-xmp-library-java.html`. Upstream repository provenance ([XmpCore 6.1.10.1 README](https://github.com/drewnoakes/xmp-core-dotnet/tree/6.1.10.1#license)) identifies the [Adobe XMP SDK](https://github.com/adobe/XMP-Toolkit-SDK/blob/main/LICENSE) BSD 3-Clause license (Adobe Systems Incorporated, copyright 2006–2007; XmpCore package copyright 2015–2021).
 
 ### Adobe XMP SDK
 
@@ -1999,7 +1999,7 @@ Licensed under the Apache License, Version 2.0.
 
 [ Magick.NET ] copyright:
 
-ï»¿Copyright Dirk Lemstra https://github.com/dlemstra/Magick.NET.
+﻿Copyright Dirk Lemstra https://github.com/dlemstra/Magick.NET.
 Licensed under the Apache License, Version 2.0.
 
 [ ImageMagick 7.1.2-33 (2026-10-10) ]
@@ -2177,16 +2177,16 @@ are met:
 1. Redistributions of source code must retain the above copyright
    notice, this list of conditions and the following disclaimer.
 
-2. The origin of this software must not be misrepresented; you must
-   not claim that you wrote the original software.  If you use this
-   software in a product, an acknowledgment in the product
+2. The origin of this software must not be misrepresented; you must 
+   not claim that you wrote the original software.  If you use this 
+   software in a product, an acknowledgment in the product 
    documentation would be appreciated but is not required.
 
 3. Altered source versions must be plainly marked as such, and must
    not be misrepresented as being the original software.
 
-4. The name of the author may not be used to endorse or promote
-   products derived from this software without specific prior written
+4. The name of the author may not be used to endorse or promote 
+   products derived from this software without specific prior written 
    permission.
 
 THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS
@@ -2815,7 +2815,7 @@ such a program is covered only if its contents constitute a work based
 on the Library (independent of the use of the Library in a tool for
 writing it).  Whether that is true depends on what the Library does
 and what the program that uses the Library does.
-
+  
   1. You may copy and distribute verbatim copies of the Library's
 complete source code as you receive it, in any medium, provided that
 you conspicuously and appropriately publish on each copy an
@@ -4078,13 +4078,13 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 fontconfig/COPYING
 
-Copyright Â© 2000,2001,2002,2003,2004,2006,2007 Keith Packard
-Copyright Â© 2005 Patrick Lam
-Copyright Â© 2007 Dwayne Bailey and Translate.org.za
-Copyright Â© 2009 Roozbeh Pournader
-Copyright Â© 2008,2009,2010,2011,2012,2013,2014,2015,2016,2017,2018,2019,2020 Red Hat, Inc.
-Copyright Â© 2008 Danilo Å egan
-Copyright Â© 2012 Google, Inc.
+Copyright © 2000,2001,2002,2003,2004,2006,2007 Keith Packard
+Copyright © 2005 Patrick Lam
+Copyright © 2007 Dwayne Bailey and Translate.org.za
+Copyright © 2009 Roozbeh Pournader
+Copyright © 2008,2009,2010,2011,2012,2013,2014,2015,2016,2017,2018,2019,2020 Red Hat, Inc.
+Copyright © 2008 Danilo Šegan
+Copyright © 2012 Google, Inc.
 
 
 Permission to use, copy, modify, distribute, and sell this software and its
@@ -4109,7 +4109,7 @@ PERFORMANCE OF THIS SOFTWARE.
 --------------------------------------------------------------------------------
 fontconfig/fc-case/CaseFolding.txt
 
-Â© 2019 UnicodeÂ®, Inc.
+© 2019 Unicode®, Inc.
 Unicode and the Unicode Logo are registered trademarks of Unicode, Inc. in the U.S. and other countries.
 For terms of use, see http://www.unicode.org/terms_of_use.html
 
@@ -4120,9 +4120,9 @@ fontconfig/src/fcatomic.h
 /*
  * Mutex operations.  Originally copied from HarfBuzz.
  *
- * Copyright Â© 2007  Chris Wilson
- * Copyright Â© 2009,2010  Red Hat, Inc.
- * Copyright Â© 2011,2012,2013  Google, Inc.
+ * Copyright © 2007  Chris Wilson
+ * Copyright © 2009,2010  Red Hat, Inc.
+ * Copyright © 2011,2012,2013  Google, Inc.
  *
  * Permission is hereby granted, without written agreement and without
  * license or royalty fees, to use, copy, modify, and distribute this
@@ -4153,7 +4153,7 @@ fontconfig/src/fcatomic.h
 fontconfig/src/fcfoundry.h
 
 /*
-  Copyright Â© 2002-2003 by Juliusz Chroboczek
+  Copyright © 2002-2003 by Juliusz Chroboczek
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -4202,9 +4202,9 @@ fontconfig/src/fcmutex.h
 /*
  * Atomic int and pointer operations.  Originally copied from HarfBuzz.
  *
- * Copyright Â© 2007  Chris Wilson
- * Copyright Â© 2009,2010  Red Hat, Inc.
- * Copyright Â© 2011,2012,2013  Google, Inc.
+ * Copyright © 2007  Chris Wilson
+ * Copyright © 2009,2010  Red Hat, Inc.
+ * Copyright © 2011,2012,2013  Google, Inc.
  *
  * Permission is hereby granted, without written agreement and without
  * license or royalty fees, to use, copy, modify, and distribute this
@@ -4329,7 +4329,7 @@ Introduction
   encourage you to use the following text:
 
    """
-    Portions of this software are copyright Â© <year> The FreeType
+    Portions of this software are copyright © <year> The FreeType
     Project (https://freetype.org).  All rights reserved.
    """
 
@@ -5969,23 +5969,23 @@ HarfBuzz is licensed under the so-called "Old MIT" license.  Details follow.
 For parts of HarfBuzz that are licensed under different licenses see individual
 files names COPYING in subdirectories where applicable.
 
-Copyright Â© 2010-2022  Google, Inc.
-Copyright Â© 2015-2020  Ebrahim Byagowi
-Copyright Â© 2019,2020  Facebook, Inc.
-Copyright Â© 2012,2015  Mozilla Foundation
-Copyright Â© 2011  Codethink Limited
-Copyright Â© 2008,2010  Nokia Corporation and/or its subsidiary(-ies)
-Copyright Â© 2009  Keith Stribley
-Copyright Â© 2011  Martin Hosken and SIL International
-Copyright Â© 2007  Chris Wilson
-Copyright Â© 2005,2006,2020,2021,2022,2023  Behdad Esfahbod
-Copyright Â© 2004,2007,2008,2009,2010,2013,2021,2022,2023  Red Hat, Inc.
-Copyright Â© 1998-2005  David Turner and Werner Lemberg
-Copyright Â© 2016  Igalia S.L.
-Copyright Â© 2022  Matthias Clasen
-Copyright Â© 2018,2021  Khaled Hosny
-Copyright Â© 2018,2019,2020  Adobe, Inc
-Copyright Â© 2013-2015  Alexei Podtelezhnikov
+Copyright © 2010-2022  Google, Inc.
+Copyright © 2015-2020  Ebrahim Byagowi
+Copyright © 2019,2020  Facebook, Inc.
+Copyright © 2012,2015  Mozilla Foundation
+Copyright © 2011  Codethink Limited
+Copyright © 2008,2010  Nokia Corporation and/or its subsidiary(-ies)
+Copyright © 2009  Keith Stribley
+Copyright © 2011  Martin Hosken and SIL International
+Copyright © 2007  Chris Wilson
+Copyright © 2005,2006,2020,2021,2022,2023  Behdad Esfahbod
+Copyright © 2004,2007,2008,2009,2010,2013,2021,2022,2023  Red Hat, Inc.
+Copyright © 1998-2005  David Turner and Werner Lemberg
+Copyright © 2016  Igalia S.L.
+Copyright © 2022  Matthias Clasen
+Copyright © 2018,2021  Khaled Hosny
+Copyright © 2018,2019,2020  Adobe, Inc
+Copyright © 2013-2015  Alexei Podtelezhnikov
 
 For full copyright notices consult the individual files in the package.
 
@@ -7457,22 +7457,22 @@ MIT License
 Copyright (c) 2023 Marti Maria Saguer
 
 Permission is hereby granted, free of charge, to any person obtaining
-a copy of this software and associated documentation files (the
+a copy of this software and associated documentation files (the 
 "Software"), to deal in the Software without restriction, including
 without limitation the rights to use, copy, modify, merge, publish,
-distribute, sublicense, and/or sell copies of the Software, and to
+distribute, sublicense, and/or sell copies of the Software, and to 
 permit persons to whom the Software is furnished to do so, subject
 to the following conditions:
 
-The above copyright notice and this permission notice shall be
+The above copyright notice and this permission notice shall be 
 included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF 
 MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
 CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
-TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE 
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 [ liblqr 0.4.2 (2012-12-04) ]
@@ -7489,7 +7489,7 @@ GNU LESSER GENERAL PUBLIC LICENSE
 the terms and conditions of version 3 of the GNU General Public
 License, supplemented by the additional permissions listed below.
 
-  0. Additional Definitions.
+  0. Additional Definitions. 
 
   As used herein, "this License" refers to version 3 of the GNU Lesser
 General Public License, and the "GNU GPL" refers to version 3 of the GNU
@@ -7590,7 +7590,7 @@ the following:
        a copy of the Library already present on the user's computer
        system, and (b) will operate properly with a modified version
        of the Library that is interface-compatible with the Linked
-       Version.
+       Version. 
 
    e) Provide Installation Information, but only if you would otherwise
    be required to provide such information under section 6 of the
@@ -8176,8 +8176,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 [ openjpeg 2.5.4 (2025-09-20) ]
 
 /*
- * The copyright in this software is being made available under the 2-clauses
- * BSD License, included below. This software may be subject to other third
+ * The copyright in this software is being made available under the 2-clauses 
+ * BSD License, included below. This software may be subject to other third 
  * party and contributor rights, including patent rights, and no such rights
  * are granted under this license.
  *
@@ -8188,7 +8188,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  * Copyright (c) 2005, Herve Drolon, FreeImage Team
  * Copyright (c) 2002-2003, Yannick Verschueren
  * Copyright (c) 2001-2003, David Janssens
- * Copyright (c) 2011-2012, Centre National d'Etudes Spatiales (CNES), France
+ * Copyright (c) 2011-2012, Centre National d'Etudes Spatiales (CNES), France 
  * Copyright (c) 2012, CS Systemes d'Information, France
  *
  * All rights reserved.
@@ -8251,7 +8251,7 @@ GNU LIBRARY GENERAL PUBLIC LICENSE
 		       Version 2, June 1991
 
  Copyright (C) 1991 Free Software Foundation, Inc.
-            59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
+    		    59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  Everyone is permitted to copy and distribute verbatim copies
  of this license document, but changing it is not allowed.
 
@@ -8382,7 +8382,7 @@ such a program is covered only if its contents constitute a work based
 on the Library (independent of the use of the Library in a tool for
 writing it).  Whether that is true depends on what the Library does
 and what the program that uses the Library does.
-
+  
   1. You may copy and distribute verbatim copies of the Library's
 complete source code as you receive it, in any medium, provided that
 you conspicuously and appropriately publish on each copy an
@@ -8712,8 +8712,8 @@ convey the exclusion of warranty; and each file should have at least the
     Library General Public License for more details.
 
     You should have received a copy of the GNU Library General Public
-    License along with this library; if not, write to the
-    Free Software Foundation, Inc., 59 Temple Place - Suite 330,
+    License along with this library; if not, write to the 
+    Free Software Foundation, Inc., 59 Temple Place - Suite 330, 
     Boston, MA  02111-1307  USA.
 
 Also add information on how to contact you by electronic and paper mail.
@@ -8749,7 +8749,7 @@ possible. They may also add themselves to the list below.
  * Copyright 2007 Luca Barbato
  * Copyright 2008 Aaron Plattner, NVIDIA Corporation
  * Copyright 2008 Rodrigo Kumpera
- * Copyright 2008 AndrÃ© TupinambÃ¡
+ * Copyright 2008 André Tupinambá
  * Copyright 2008 Mozilla Corporation
  * Copyright 2008 Frederic Plourde
  * Copyright 2009, Oracle and/or its affiliates. All rights reserved.
@@ -8765,7 +8765,7 @@ possible. They may also add themselves to the list below.
  * The above copyright notice and this permission notice (including the next
  * paragraph) shall be included in all copies or substantial portions of the
  * Software.
- *
+ * 
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
@@ -8916,8 +8916,8 @@ be appreciated.
 
 The MIT License (MIT)
 
-Copyright Â© 2015 Information Technology Authority (ITA) <foss@ita.gov.om>
-Copyright Â© 2016-2026 Khaled Hosny <khaled@aliftype.com>
+Copyright © 2015 Information Technology Authority (ITA) <foss@ita.gov.om>
+Copyright © 2016-2026 Khaled Hosny <khaled@aliftype.com>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9087,7 +9087,7 @@ such a program is covered only if its contents constitute a work based
 on the Library (independent of the use of the Library in a tool for
 writing it).  Whether that is true depends on what the Library does
 and what the program that uses the Library does.
-
+  
   1. You may copy and distribute verbatim copies of the Library's
 complete source code as you receive it, in any medium, provided that
 you conspicuously and appropriately publish on each copy an
@@ -9535,7 +9535,7 @@ such a program is covered only if its contents constitute a work based
 on the Library (independent of the use of the Library in a tool for
 writing it).  Whether that is true depends on what the Library does
 and what the program that uses the Library does.
-
+  
   1. You may copy and distribute verbatim copies of the Library's
 complete source code as you receive it, in any medium, provided that
 you conspicuously and appropriately publish on each copy an
@@ -9887,10 +9887,10 @@ That's all there is to it!
 
 # LibTIFF license
 
-Copyright Â© 1988-1997 Sam Leffler\
-Copyright Â© 1991-1997 Silicon Graphics, Inc.
+Copyright © 1988-1997 Sam Leffler\
+Copyright © 1991-1997 Silicon Graphics, Inc.
 
-Permission to use, copy, modify, distribute, and sell this software and
+Permission to use, copy, modify, distribute, and sell this software and 
 its documentation for any purpose is hereby granted without fee, provided
 that (i) the above copyright notices and this permission notice appear in
 all copies of the software and related documentation, and (ii) the names of
@@ -9898,15 +9898,15 @@ Sam Leffler and Silicon Graphics may not be used in any advertising or
 publicity relating to the software without the specific, prior written
 permission of Sam Leffler and Silicon Graphics.
 
-THE SOFTWARE IS PROVIDED "AS-IS" AND WITHOUT WARRANTY OF ANY KIND,
-EXPRESS, IMPLIED OR OTHERWISE, INCLUDING WITHOUT LIMITATION, ANY
-WARRANTY OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.
+THE SOFTWARE IS PROVIDED "AS-IS" AND WITHOUT WARRANTY OF ANY KIND, 
+EXPRESS, IMPLIED OR OTHERWISE, INCLUDING WITHOUT LIMITATION, ANY 
+WARRANTY OF MERCHANTABILITY OR FITNESS FOR A PARTICULAR PURPOSE.  
 
 IN NO EVENT SHALL SAM LEFFLER OR SILICON GRAPHICS BE LIABLE FOR
 ANY SPECIAL, INCIDENTAL, INDIRECT OR CONSEQUENTIAL DAMAGES OF ANY KIND,
 OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
-WHETHER OR NOT ADVISED OF THE POSSIBILITY OF DAMAGE, AND ON ANY THEORY OF
-LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
+WHETHER OR NOT ADVISED OF THE POSSIBILITY OF DAMAGE, AND ON ANY THEORY OF 
+LIABILITY, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE 
 OF THIS SOFTWARE.
 
 # Lempel-Ziv & Welch Compression (tif_lzw.c) license

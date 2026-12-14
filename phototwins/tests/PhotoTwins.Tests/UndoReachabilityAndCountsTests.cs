@@ -288,4 +288,153 @@ public class UndoReachabilityAndCountsTests
         }
         WpfHost.SetTheme(false);
     }
+
+    [Fact]
+    public async Task Unknown_Gone_And_Restored_Rows_Suppress_WhereText_Location_While_Done_Keeps_It_And_PutBack_Updates_Live()
+    {
+        using var e = new Step3Env("undo-where-accuracy");
+        var when = new DateTime(2026, 12, 14, 10, 0, 0);
+        // Seed Done, Unknown, Gone, Restored entries for both Recycle Bin and Duplicates-to-delete methods.
+        var doneBinPath = Path.Combine(e.Ws.Pictures, "done_bin.jpg");
+        var binDir = Path.Combine(e.Ws.Root, "fake-bin");
+        Directory.CreateDirectory(binDir);
+        var binCopy = Path.Combine(binDir, "done_bin.jpg");
+        var bytes = TestPhotoFactory.StandIn(150, 4096);
+        File.WriteAllBytes(binCopy, bytes);
+        string sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).ToLowerInvariant();
+        string keeper = Path.Combine(e.Ws.Pictures, "keeper.jpg");
+
+        e.S.Journal.Append(new JournalEntry("done-bin", "a-bin", when, doneBinPath, bytes.Length, 1, sha, "k", keeper, RemoveMethod.Recycle, EntryStatus.Done, binCopy, null));
+        e.S.Journal.Append(new JournalEntry("unk-bin", "a-bin", when, Path.Combine(e.Ws.Pictures, "unk_bin.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Recycle, EntryStatus.Unknown, null, "Interrupted"));
+        e.S.Journal.Append(new JournalEntry("gone-bin", "a-bin", when, Path.Combine(e.Ws.Pictures, "gone_bin.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Recycle, EntryStatus.Gone, null, null));
+        e.S.Journal.Append(new JournalEntry("rest-bin", "a-bin", when, Path.Combine(e.Ws.Pictures, "rest_bin.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Recycle, EntryStatus.Restored, null, null));
+
+        e.S.Journal.Append(new JournalEntry("done-fld", "a-fld", when.AddMinutes(-1), Path.Combine(e.Ws.Pictures, "done_fld.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Folder, EntryStatus.Done, Path.Combine(e.Ws.Pictures, "Duplicates to delete", "done_fld.jpg"), null));
+        e.S.Journal.Append(new JournalEntry("unk-fld", "a-fld", when.AddMinutes(-1), Path.Combine(e.Ws.Pictures, "unk_fld.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Folder, EntryStatus.Unknown, null, "Interrupted"));
+        e.S.Journal.Append(new JournalEntry("gone-fld", "a-fld", when.AddMinutes(-1), Path.Combine(e.Ws.Pictures, "gone_fld.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Folder, EntryStatus.Gone, null, null));
+        e.S.Journal.Append(new JournalEntry("rest-fld", "a-fld", when.AddMinutes(-1), Path.Combine(e.Ws.Pictures, "rest_fld.jpg"), 4096, 1, sha, "k", keeper, RemoveMethod.Folder, EntryStatus.Restored, null, null));
+
+        // Put back live on 207-row batch via holding folder (Folder method) too.
+        var holding = Path.Combine(e.Ws.Pictures, "Duplicates to delete");
+        Directory.CreateDirectory(holding);
+        for (int i = 0; i < 205; i++)
+        {
+            var dest = Path.Combine(holding, $"b{i:000}.jpg");
+            File.WriteAllBytes(dest, bytes);
+            e.S.Journal.Append(new JournalEntry($"b{i:000}", "batch-207", when.AddMinutes(1), Path.Combine(e.Ws.Pictures, $"b{i:000}.jpg"), bytes.Length, 1, sha, "k", keeper, RemoveMethod.Folder, EntryStatus.Done, dest, null));
+        }
+        e.S.Journal.Append(new JournalEntry("b-unk-1", "batch-207", when.AddMinutes(1), Path.Combine(e.Ws.Pictures, "b_unk_1.jpg"), bytes.Length, 1, sha, "k", keeper, RemoveMethod.Recycle, EntryStatus.Unknown, null, "Interrupted"));
+        e.S.Journal.Append(new JournalEntry("b-unk-2", "batch-207", when.AddMinutes(1), Path.Combine(e.Ws.Pictures, "b_unk_2.jpg"), bytes.Length, 1, sha, "k", keeper, RemoveMethod.Folder, EntryStatus.Unknown, null, "Interrupted"));
+
+        var undo = NewUndo(e);
+        var byId = undo.Actions.SelectMany(a => a.AllRows).ToDictionary(r => r.Entry.Id);
+
+        Assert.Equal("In the Recycle Bin", byId["done-bin"].WhereText);
+        Assert.Equal(Visibility.Visible, byId["done-bin"].WhereVisibility);
+        Assert.Equal("In the \"Duplicates to delete\" folder", byId["done-fld"].WhereText);
+        Assert.Equal(Visibility.Visible, byId["done-fld"].WhereVisibility);
+
+        foreach (var id in new[] { "unk-bin", "gone-bin", "rest-bin", "unk-fld", "gone-fld", "rest-fld", "b-unk-1", "b-unk-2" })
+        {
+            Assert.Equal("", byId[id].WhereText);
+            Assert.Equal(Visibility.Collapsed, byId[id].WhereVisibility);
+        }
+
+        // Live transition when Put back succeeds on Done row: location suppresses without new claims.
+        var targetRow = byId["b000"];
+        Assert.Equal("In the \"Duplicates to delete\" folder", targetRow.WhereText);
+        await WpfHost.Run(() => undo.PutBackAsync(targetRow.Entry));
+        Assert.Equal(EntryStatus.Restored, targetRow.Entry.Status);
+        Assert.Equal("", targetRow.WhereText);
+        Assert.Equal(Visibility.Collapsed, targetRow.WhereVisibility);
+    }
+
+    [Fact]
+    public async Task Long_201_Conflict_Error_List_And_Mixed_Batch_Keep_Undo_Actions_ShowMore_And_Close_Reachable()
+    {
+        using var e = new Step3Env("undo-201-errors-mixed");
+        for (int i = 0; i < 205; i++)
+            e.Identical(4000 + i, $"G{i % 10}\\conflict_sample_photo_{i:000}_a.jpg", $"G{i % 10}\\conflict_sample_photo_{i:000}_b.jpg");
+        await e.ScanAsync();
+        e.Dialogs.Answer(DialogChoice.Primary);
+        await e.RemoveAllExactAsync();
+
+        var undoCheck = NewUndo(e);
+        var entries = Assert.Single(undoCheck.Actions).AllRows.Select(r => r.Entry).ToList();
+        Assert.Equal(205, entries.Count);
+
+        // Place new conflicting files at the first 105 original paths (leaving 100 clear for mixed success/failure).
+        for (int i = 0; i < 105; i++)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(entries[i].OriginalPath)!);
+            File.WriteAllText(entries[i].OriginalPath, $"occupant-{i}");
+        }
+
+        await WpfHost.Run(async () =>
+        {
+            var win = new UndoWindow(e.S, e.Vm);
+            win.ApplyWorkAreaForTest(new Rect(0, 0, 652, 700));
+            var view = win.View;
+            var scroller = win.ViewportScrollerControl;
+            win.Content = null;
+            var host = SelfCheck.Host(scroller, 652, 700, 1);
+            win.ApplyWorkAreaForTest(new Rect(0, 0, 652, 700), 652, 700);
+            WpfHost.DoEvents();
+            host.UpdateLayout();
+
+            await win.Model.PutBackAllAsync(win.Model.Actions[0].AllRows);
+            WpfHost.DoEvents();
+            host.UpdateLayout();
+
+            // Mixed outcomes: 100 restored, 105 left untouched with occupant files intact.
+            for (int i = 0; i < 105; i++)
+                Assert.Equal($"occupant-{i}", File.ReadAllText(entries[i].OriginalPath));
+
+            Assert.Equal(Visibility.Visible, win.Model.MessageVisibility);
+            Assert.True(view.MessageCard.ActualHeight <= 145, $"Message card exceeded bounded height ({view.MessageCard.ActualHeight:0.0}).");
+            Assert.True(view.MessageScroller.ScrollableHeight > 0, "Long error list must scroll inside MessageScroller.");
+            Assert.True(view.ActionsScroller.ActualHeight >= 350, $"Actions list viewport lost too much height ({view.ActionsScroller.ActualHeight:0.0}).");
+
+            var putBack = FindExactButton(view, "Put back");
+            var putBackAll = FindExactButton(view, "Put back all");
+            var showMore = FindExactButton(view, "Show more");
+            var close = FindExactButton(view, "Close");
+            Assert.NotNull(putBack);
+            Assert.NotNull(putBackAll);
+            Assert.NotNull(showMore);
+            Assert.NotNull(close);
+
+            // Shrink to minimum 620x400 height and verify conflicts with 201+ total errors still leave list, Show more, Put back, and Close reachable.
+            host.Width = 620;
+            host.Height = 400;
+            host.Measure(new Size(620, 400));
+            host.Arrange(new Rect(0, 0, 620, 400));
+            win.ApplyWorkAreaForTest(new Rect(0, 0, 620, 400), 620, 400);
+            WpfHost.DoEvents();
+            host.UpdateLayout();
+
+            Assert.True(view.ActionsScroller.ActualHeight >= 100, $"Actions list viewport collapsed at 620x400 ({view.ActionsScroller.ActualHeight:0.0}).");
+            foreach (var btn in new[] { putBack!, putBackAll!, showMore!, close! })
+            {
+                btn.BringIntoView();
+                WpfHost.DoEvents();
+                host.UpdateLayout();
+                var pt = btn.TranslatePoint(new Point(0, 0), host);
+                Assert.True(pt.X >= -0.5 && pt.X + btn.ActualWidth <= 620.5, $"Button '{btn.Content}' overflowed width.");
+                Assert.True(pt.Y >= -0.5 && pt.Y + btn.ActualHeight <= 400.5, $"Button '{btn.Content}' overflowed height.");
+            }
+            Assert.Empty(SelfCheck.FindCutOffText(view));
+            win.Close();
+        });
+    }
+
+    private static System.Windows.Controls.Button? FindExactButton(DependencyObject root, string text)
+    {
+        if (root is System.Windows.Controls.Button b && b.Content is string s && string.Equals(s, text, StringComparison.Ordinal) && b.Visibility == Visibility.Visible)
+            return b;
+        int n = System.Windows.Media.VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < n; i++)
+            if (FindExactButton(System.Windows.Media.VisualTreeHelper.GetChild(root, i), text) is { } found) return found;
+        return null;
+    }
 }

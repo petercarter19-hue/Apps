@@ -68,14 +68,6 @@ internal static class WindowFit
         return new Rect(left / sx, top / sy, Math.Max(1.0, (right - left) / sx), Math.Max(1.0, (bottom - top) / sy));
     }
 
-    public static (double scaleX, double scaleY) ResolveMonitorDpiScale(int hresult, uint monitorDpiX, uint monitorDpiY, DpiScale fallback)
-    {
-        if (hresult == 0 && monitorDpiX > 0 && monitorDpiY > 0)
-            return (monitorDpiX / 96.0, monitorDpiY / 96.0);
-        return (fallback.DpiScaleX > 0 ? fallback.DpiScaleX : 1.0,
-                fallback.DpiScaleY > 0 ? fallback.DpiScaleY : 1.0);
-    }
-
     public static WindowFitResult FitWindow(WindowFitSpec spec, Rect workArea, double currentWidth, double currentHeight, double currentLeft, double currentTop)
     {
         double availW = workArea.Width > 0 ? workArea.Width : spec.DefaultWidth;
@@ -151,7 +143,6 @@ internal sealed class WindowClampAdapter
     internal const int WmExitSizeMove = 0x0232;
 
     private const uint MonitorDefaultToNearest = 2;
-    private const int MdtEffectiveDpi = 0;
 
     private readonly Window _window;
     private readonly WindowFitSpec _spec;
@@ -187,6 +178,7 @@ internal sealed class WindowClampAdapter
         _window.DpiChanged += OnDpiChanged;
         _window.LocationChanged += OnLocationChanged;
         _window.SizeChanged += OnWindowSizeChanged;
+        _window.ContentRendered += OnWindowContentRendered;
         _scroller.SizeChanged += OnScrollerSizeChanged;
         _scroller.ScrollChanged += OnScrollerScrollChanged;
         _window.Closed += OnWindowClosed;
@@ -194,6 +186,12 @@ internal sealed class WindowClampAdapter
 
     internal void ApplyWorkAreaForTest(Rect workArea, double? windowWidth = null, double? windowHeight = null) =>
         ApplyFit(workArea, windowWidth, windowHeight);
+
+    internal void ReclampSizeToContentForTest(double actualWidth, double actualHeight)
+    {
+        if (_closed || _applyingWorkArea || !_spec.SizeToContentHeight || _lastWorkArea is not { } area) return;
+        ApplyFit(area, actualWidth, actualHeight);
+    }
 
     internal bool HandleWindowMessageForTest(int msg, IntPtr wParam) => HandleWindowMessage(msg, wParam);
 
@@ -266,7 +264,23 @@ internal sealed class WindowClampAdapter
 
     private void OnDpiChanged(object? sender, DpiChangedEventArgs e) => OnDpiChangedForTest(e.NewDpi);
     private void OnLocationChanged(object? sender, EventArgs e) => OnLocationChangedForTest();
-    private void OnWindowSizeChanged(object? sender, SizeChangedEventArgs e) => UpdateViewportMode();
+
+    private void OnWindowSizeChanged(object? sender, SizeChangedEventArgs e)
+    {
+        if (_spec.SizeToContentHeight && !_applyingWorkArea && _lastWorkArea is { } area && _window.ActualHeight > 0)
+        {
+            ApplyFit(area);
+            return;
+        }
+        UpdateViewportMode();
+    }
+
+    private void OnWindowContentRendered(object? sender, EventArgs e)
+    {
+        if (_spec.SizeToContentHeight && !_applyingWorkArea && _lastWorkArea is { } area && _window.ActualHeight > 0)
+            ApplyFit(area);
+    }
+
     private void OnScrollerSizeChanged(object? sender, SizeChangedEventArgs e) => UpdateViewportMode();
 
     private void OnScrollerScrollChanged(object? sender, ScrollChangedEventArgs e)
@@ -284,6 +298,7 @@ internal sealed class WindowClampAdapter
         _window.DpiChanged -= OnDpiChanged;
         _window.LocationChanged -= OnLocationChanged;
         _window.SizeChanged -= OnWindowSizeChanged;
+        _window.ContentRendered -= OnWindowContentRendered;
         _scroller.SizeChanged -= OnScrollerSizeChanged;
         _scroller.ScrollChanged -= OnScrollerScrollChanged;
         _window.Closed -= OnWindowClosed;
@@ -311,9 +326,11 @@ internal sealed class WindowClampAdapter
         try
         {
             _lastWorkArea = workArea;
+            double activeW = windowWidthOverride ?? (_window.ActualWidth > 0 ? _window.ActualWidth : _window.Width);
+            double activeH = windowHeightOverride ?? (_window.ActualHeight > 0 ? _window.ActualHeight : _window.Height);
             var fit = WindowFit.FitWindow(_spec, workArea,
-                _window.ActualWidth > 0 ? _window.ActualWidth : _window.Width,
-                _window.ActualHeight > 0 ? _window.ActualHeight : _window.Height,
+                activeW,
+                activeH,
                 _window.Left,
                 _window.Top);
             _window.MinWidth = fit.MinWidth;
@@ -383,28 +400,16 @@ internal sealed class WindowClampAdapter
                 var info = new MonitorInfo { cbSize = Marshal.SizeOf<MonitorInfo>() };
                 if (GetMonitorInfoW(monitor, ref info))
                 {
-                    var fallbackDpi = VisualTreeHelper.GetDpi(_window);
-                    (double sx, double sy) = dpiOverride is { } d
-                        ? (d.DpiScaleX > 0 ? d.DpiScaleX : 1.0, d.DpiScaleY > 0 ? d.DpiScaleY : 1.0)
-                        : QueryMonitorDpiScale(monitor, fallbackDpi);
+                    // Convert physical rcWork using the window's active WPF transform DPI so Window.Left/Top/Width
+                    // match WPF's coordinate space; DpiChanged then re-fits once WPF switches the window transform.
+                    var dpi = dpiOverride ?? VisualTreeHelper.GetDpi(_window);
                     return WindowFit.PhysicalWorkAreaToDips(
                         info.rcWork.Left, info.rcWork.Top, info.rcWork.Right, info.rcWork.Bottom,
-                        sx, sy);
+                        dpi.DpiScaleX, dpi.DpiScaleY);
                 }
             }
         }
         return SystemParameters.WorkArea;
-    }
-
-    private static (double scaleX, double scaleY) QueryMonitorDpiScale(IntPtr monitor, DpiScale fallback)
-    {
-        try
-        {
-            int hr = GetDpiForMonitor(monitor, MdtEffectiveDpi, out uint dpiX, out uint dpiY);
-            return WindowFit.ResolveMonitorDpiScale(hr, dpiX, dpiY, fallback);
-        }
-        catch (DllNotFoundException) { return (fallback.DpiScaleX > 0 ? fallback.DpiScaleX : 1.0, fallback.DpiScaleY > 0 ? fallback.DpiScaleY : 1.0); }
-        catch (EntryPointNotFoundException) { return (fallback.DpiScaleX > 0 ? fallback.DpiScaleX : 1.0, fallback.DpiScaleY > 0 ? fallback.DpiScaleY : 1.0); }
     }
 
     private static bool AreClose(double a, double b) => double.IsFinite(a) && double.IsFinite(b) && Math.Abs(a - b) < 0.5;
@@ -421,7 +426,4 @@ internal sealed class WindowClampAdapter
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref MonitorInfo lpmi);
-
-    [DllImport("shcore.dll")]
-    private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
 }

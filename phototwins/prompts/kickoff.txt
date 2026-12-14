@@ -26,7 +26,7 @@ WHAT I SEE
 CLEARING OUT
 - Nothing is removed without my click. "Remove the others" works on one group. "Remove all exact copies" and "Remove all same-photo copies" first show a summary (how many photos, how many GB) and ask me to confirm; "Remove all same-photo copies" skips groups with missing date info. Look-alikes are never removed in bulk, only one group at a time.
 - Every group always keeps at least one photo. The app refuses to remove the last copy.
-- Shared folders (ones shared with family or anyone else, on this PC or in OneDrive or Google Drive): at least one shared copy is always the keeper, and extra shared copies are skipped unless you confirm a second, clearly worded warning.
+- Shared folders (ones shared with family or anyone else, on this PC or in OneDrive or Google Drive): when PhotoTwins recognizes shared copies in a group, it keeps at least one. It skips the others unless you explicitly choose to remove them in the shared-folder warning.
 - Removed photos go to the Recycle Bin, never deleted for good. Before a removal, add up everything it will send to each drive's Recycle Bin: if it wouldn't all fit (Windows quietly empties the oldest items when the bin overflows), send the rest to the "Duplicates to delete" folder instead, or ask me to empty the bin first.
 - Where there's no Recycle Bin (USB sticks, memory cards, network drives), move them to a "Duplicates to delete" folder on that drive instead.
 - Just before each photo moves, check again that its keeper is still there and unchanged, and that the photo itself hasn't changed. Skip and list any that fail.

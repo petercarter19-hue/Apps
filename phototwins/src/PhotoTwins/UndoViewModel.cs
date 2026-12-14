@@ -25,7 +25,10 @@ public sealed class UndoRowVm : ObservableObject
     public string SizeText => Format.Size(Entry.Size);
     public bool CanPutBack => Entry.Status == EntryStatus.Done;
 
-    public string WhereText => Entry.Method == RemoveMethod.Recycle ? "In the Recycle Bin" : "In the \"Duplicates to delete\" folder";
+    public string WhereText => !CanPutBack
+        ? ""
+        : Entry.Method == RemoveMethod.Recycle ? "In the Recycle Bin" : "In the \"Duplicates to delete\" folder";
+    public Visibility WhereVisibility => WhereText.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
 
     public string StatusText => Entry.Status switch
     {
@@ -41,7 +44,7 @@ public sealed class UndoRowVm : ObservableObject
     public void Update(JournalEntry e)
     {
         Entry = e;
-        foreach (var n in new[] { nameof(CanPutBack), nameof(StatusText), nameof(StatusVisibility), nameof(ButtonVisibility), nameof(RowOpacity), nameof(WhereText) }) Raise(n);
+        foreach (var n in new[] { nameof(CanPutBack), nameof(StatusText), nameof(StatusVisibility), nameof(ButtonVisibility), nameof(RowOpacity), nameof(WhereText), nameof(WhereVisibility) }) Raise(n);
         PutBackCommand.Changed();
     }
 }

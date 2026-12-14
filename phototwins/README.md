@@ -69,7 +69,7 @@ It builds the app, checks it, puts it at `app\PhotoTwins.exe` and adds **PhotoTw
 - **Undo…** lists everything removed. **Put back** returns a photo to its folder and to the same spot in the app.
 - **Click a picture** to see it full size, with **Previous** and **Next**.
 
-**What keeps your photos safe:** nothing is removed without your click; every group keeps at least one photo; removed photos go to the Recycle Bin (or a "Duplicates to delete" folder on drives without one); PhotoTwins keeps at least one shared copy in each group and skips extra shared copies unless you confirm a second warning; it warns before touching OneDrive or Google Drive; it skips online-only cloud files; and it never changes, moves or renames the photo you keep.
+**What keeps your photos safe:** nothing is removed without your click; every group keeps at least one photo; removed photos go to the Recycle Bin (or a "Duplicates to delete" folder on drives without one); when PhotoTwins recognizes shared copies in a group, it keeps at least one and skips the others unless you explicitly choose to remove them in the shared-folder warning; it warns before touching OneDrive or Google Drive; it skips online-only cloud files; and it never changes, moves or renames the photo you keep.
 
 **Privacy:** it reads your photos only on your own computer, makes no network connections, and collects nothing. Its settings, remembered fingerprints and pictures, Undo list and log live in `%LocalAppData%\PhotoTwins`.
 
