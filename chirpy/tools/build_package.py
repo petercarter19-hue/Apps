@@ -1,7 +1,7 @@
 """Builds the Chirpy package: a folder with Setup.cmd that installs without internet or administrator rights.
 
     python tools/build_package.py --runtime <runtime folder> --model <model folder> --out <output folder>
-                                  [--build 014a42c3] [--version 1.1.0]
+                                  [--build <8-hex-sha>] [--version 1.1.1]
 
 <runtime folder>  a Python 3.13 for Windows (python.exe, pythonw.exe, Lib, tcl) with the pinned packages in
                   installer/requirements-friend.txt already installed. tools/make_runtime.ps1 makes one.
@@ -11,9 +11,10 @@
 The package is written to <output folder>/Chirpy. It holds the app (app/), the setup scripts, the notices and license, the
 runtime (python/) and the model (models/). The runtime and the model are hard-linked when they are on the same drive.
 --build and --version are only the label written to VERSION.txt (shown in the installer and in Chirpy's feedback link);
-the defaults are the label of the released Chirpy-Setup.exe.
+pass the 8-hex-character commit hash of the frozen release commit via --build.
 """
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -77,6 +78,19 @@ def build(runtime, model, out, build_id, version):
         link_or_copy(src, pkg / "python" / rel)
     for name in MODEL_FILES:
         link_or_copy(model / name, pkg / "models" / "parakeet-tdt-0.6b-v2" / name)
+    manifest = []
+    for sub in ("app", "python", "models"):
+        root = pkg / sub
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(pkg).as_posix()
+            if rel == "app/config.json":
+                continue
+            install_rel = rel[4:] if sub == "app" else rel
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            manifest.append(f"{install_rel}\t{digest}\n")
+    (pkg / "chirpy-owned.tsv").write_text("".join(manifest), encoding="utf-8")
     return pkg
 
 
@@ -85,8 +99,8 @@ if __name__ == "__main__":
     ap.add_argument("--runtime", required=True)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--build", default="014a42c3")
-    ap.add_argument("--version", default="1.1.0")
+    ap.add_argument("--build", default="00000000")
+    ap.add_argument("--version", default="1.1.1")
     a = ap.parse_args()
     if not re.fullmatch(r"[0-9a-f]{8}", a.build) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", a.version):
         sys.exit("--build must be 8 hex digits and --version like 1.1.0")

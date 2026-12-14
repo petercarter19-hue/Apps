@@ -273,6 +273,10 @@ Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
 }
 Copy-Item -LiteralPath (Join-Path $here 'uninstall.ps1') -Destination (Join-Path $InstallDir 'uninstall.ps1') -Force
+$manifestSrc = Join-Path $here 'chirpy-owned.tsv'
+if (Test-Path -LiteralPath $manifestSrc -PathType Leaf) {
+    Copy-Item -LiteralPath $manifestSrc -Destination (Join-Path $InstallDir '.chirpy-owned.tsv') -Force
+}
 foreach ($doc in 'LICENSE.txt', 'THIRD-PARTY-NOTICES.md', 'README.txt') {   # Chirpy's MIT license, the third-party notices and this guide stay with the install
     Copy-Item -LiteralPath (Join-Path $here $doc) -Destination (Join-Path $InstallDir $doc) -Force
 }
