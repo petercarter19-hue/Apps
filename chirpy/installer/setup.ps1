@@ -231,14 +231,60 @@ if ($RetireOnly) {   # (Chirpy-Setup.exe, after its install worked)
     exit 0
 }
 
-# A copy already running from this folder (or from the earlier folder) is stopped first (only those copies).
+# A copy already running from this folder (or from the earlier folder) is stopped cleanly first (only Chirpy instances, never unrelated scripts).
 $stopDirs = @($InstallDir) + @(if ($old) { $old })
-$running = Get-CimInstance Win32_Process | Where-Object {
-    $exe = $_.ExecutablePath
-    $_.Name -in 'python.exe', 'pythonw.exe' -and $exe -and
-    ($stopDirs | Where-Object { $exe.StartsWith($_ + '\python\', [StringComparison]::OrdinalIgnoreCase) }) }
-foreach ($p in $running) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-if ($running) { Start-Sleep -Seconds 1; Say 'Stopped the copy that was running.' }
+function Get-OwnedChirpy([string[]]$dirs) {
+    return @(Get-CimInstance Win32_Process | Where-Object {
+        $exe = $_.ExecutablePath
+        $cmd = [string]$_.CommandLine
+        if (-not ($_.Name -in 'python.exe', 'pythonw.exe') -or -not $exe -or -not $cmd) { return $false }
+        $inDir = $false
+        foreach ($d in $dirs) {
+            $norm = [IO.Path]::GetFullPath($d).TrimEnd('\')
+            if ($exe.StartsWith($norm + '\python\', [StringComparison]::OrdinalIgnoreCase)) { $inDir = $true; break }
+        }
+        if (-not $inDir) { return $false }
+        return ($cmd -match '(?i)(?:^|[\s"\\/])(voicetool\.py|light_start\.py)(?:$|[\s"])')
+    })
+}
+$running = @(Get-OwnedChirpy $stopDirs)
+if ($running.Count) {
+    foreach ($d in $stopDirs) {
+        try {
+            $norm = [IO.Path]::GetFullPath($d).TrimEnd('\').ToLowerInvariant()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm))) -replace '-', '').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }
+            $ev = $null
+            if ([Threading.EventWaitHandle]::TryOpenExisting(('Local\Chirpy-Stop-' + $hex), [ref]$ev)) {
+                try { [void]$ev.Set() } finally { $ev.Dispose() }
+            }
+        } catch { }
+    }
+    foreach ($p in $running) {
+        try {
+            $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+        } catch { }
+    }
+    for ($i = 0; $i -lt 30; $i++) {
+        $cur = @(Get-OwnedChirpy $stopDirs)
+        $alive = @($running | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+        if (-not $alive.Count) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    foreach ($m in $running) {
+        $c = @(Get-OwnedChirpy $stopDirs) | Where-Object {
+            $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
+            $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
+        } | Select-Object -First 1
+        if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    Start-Sleep -Milliseconds 300
+    $rem = @(Get-OwnedChirpy $stopDirs)
+    $stuck = @($running | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+    if ($stuck.Count) { Refuse 'Could not stop the running Chirpy copy cleanly. Close it from its tray icon and run Setup again.' }
+    Say 'Stopped the copy that was running.'
+}
 
 Say "Installing Chirpy to $InstallDir"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -257,7 +303,7 @@ if ($CarryOverOnly) {   # (Chirpy-Setup.exe copies the program itself and makes 
     exit 0
 }
 foreach ($part in 'python', 'models') {
-    $null = robocopy (Join-Path $here $part) (Join-Path $InstallDir $part) /MIR /NFL /NDL /NJH /NJS /NP /R:2 /W:1
+    $null = robocopy (Join-Path $here $part) (Join-Path $InstallDir $part) /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1
     if ($LASTEXITCODE -ge 8) { Refuse "Copying $part failed (robocopy $LASTEXITCODE). Nothing else was changed; run Setup again." }
 }
 $app = Join-Path $here 'app'

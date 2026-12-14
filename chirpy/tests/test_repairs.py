@@ -569,7 +569,10 @@ def test_b2_native_edit_probe_distinguishes_same_word_at_different_offsets(monke
     monkeypatch.setattr(ctypes.windll, "user32", FakeUser32())
     snap_none = commands._native_edit_snapshot(123)
     assert snap_none["field_id"] == ("win32_edit", 123)
-    assert snap_none["selection_state"] == ("none", None)
+    assert snap_none["selection_state"][0] == "none" and snap_none["selection_state"][1] is not None
+    state["start"] = state["end"] = 10
+    snap_none_moved = commands._native_edit_snapshot(123)
+    assert snap_none["selection_state"] != snap_none_moved["selection_state"]
 
     state["start"], state["end"] = 0, 3
     snap_first = commands._native_edit_snapshot(123)
@@ -1543,14 +1546,21 @@ $global:MockState = [ordered]@{{
 
 function Get-CimInstance {{
     param($ClassName)
-    return @([PSCustomObject]@{{ Name = 'pythonw.exe'; ProcessId = 999999; ExecutablePath = '{str(app_dir / "python" / "pythonw.exe").replace("'", "''")}' }})
+    $all = @([PSCustomObject]@{{
+        Name = 'pythonw.exe'
+        ProcessId = 999999
+        ExecutablePath = '{str(app_dir / "python" / "pythonw.exe").replace("'", "''")}'
+        CommandLine = '"{str(app_dir / "python" / "pythonw.exe").replace("'", "''")}" -s -E "{str(app_dir / "voicetool.py").replace("'", "''")}"'
+        CreationDate = '20261214100000'
+    }})
+    return @($all | Where-Object {{ $_.ProcessId -notin $global:MockState.stopped_pids }})
 }}
 function Stop-Process {{
     param($Id, [switch]$Force, $ErrorAction)
     $global:MockState.stopped_pids += $Id
 }}
 function Start-Sleep {{
-    param($Seconds)
+    param([int]$Seconds = 0, [int]$Milliseconds = 0)
 }}
 function Get-ItemProperty {{
     param($Path, $Name, $ErrorAction)
@@ -1986,7 +1996,11 @@ def test_unicode_fallback_sends_single_char_per_sendinput_with_interkey_delay(mo
         },
     }
     _wire_window_probe_env(monkeypatch, lambda: editor, probes)
-    si = wire_fake_send_input(monkeypatch)
+    # Case 2: Updating probe simulates real cursor advancing as each character lands.
+    def advance_caret(chunk, so_far):
+        editor["probe"]["selection_state"] = ("none", f"{len(so_far)}:{hashlib.sha256(so_far.encode()).hexdigest()[:8]}")
+
+    si = wire_fake_send_input(monkeypatch, on_batch=advance_caret)
     sleeps = []
     monkeypatch.setattr(vt.time, "sleep", lambda s: sleeps.append(s))
 
@@ -2002,3 +2016,669 @@ def test_unicode_fallback_sends_single_char_per_sendinput_with_interkey_delay(mo
     assert len(sleeps) >= len(sample) - 1
     assert all(s > 0 for s in sleeps)
     assert cb.empty_calls == 0
+
+
+# ==============================================================================
+# Final Review Fixes (Findings 1-7 on 66c1115d)
+# ==============================================================================
+
+def test_final_1_partial_restore_and_rollback_preserve_racing_copy(monkeypatch):
+    class FakeKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(self_ctx):
+                    return self_ctx
+
+                def __exit__(self_ctx, *exc):
+                    return False
+
+            return _Ctx()
+
+        def tap(self, k):
+            pass
+
+    real_sleep = time.sleep
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.005, 0.005))
+    monkeypatch.setattr(vt.time, "sleep", lambda s: real_sleep(0.001) if s < 0.1 else None)
+
+    # Case A: Partial format failure -> on_close races a new multi-format user copy BEFORE seq is sampled!
+    cb = FakeClipboard({13: "Original", 0xC099: b"aux"}, bump_on_close=True)
+    wire_fake_clipboard(monkeypatch, cb)
+    tapped = []
+
+    class PartialRaceKb(FakeKb):
+        def tap(self, k):
+            tapped.append(k)
+            cb.fail_formats_on_set = {0xC099}
+            cb.on_close = lambda: cb.external_copy("Raced after partial close", pid=999)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", PartialRaceKb)
+    warnings = []
+    res = vt.paste("Dictation", on_restore_failed=lambda r: warnings.append(r))
+    # Clear fail_formats_on_set: if retry blindly trusted sequence number alone it would wipe "Raced after partial close"!
+    cb.fail_formats_on_set.clear()
+    cb.data[0xC088] = b"keep-extra"
+    assert vt.wait_pending_restores(timeout=1.0) is True
+    assert tapped == ["v"]
+    assert warnings == []
+    assert cb.data.get(13) == "Raced after partial close"
+    assert cb.data.get(0xC088) == b"keep-extra"
+
+    # Case B: Initial clipboard setup fails partway + on_close races competing copy during rollback!
+    cb_roll = FakeClipboard({13: "Orig", 0xC099: b"aux"}, bump_on_close=True)
+    wire_fake_clipboard(monkeypatch, cb_roll)
+    tapped_roll = []
+
+    class RollKb(FakeKb):
+        def tap(self, k):
+            tapped_roll.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", RollKb)
+    cb_roll.fail_formats_on_set = {13}  # First attempt (setup SetClipboardText OR rollback) fails on 13; restore writes 0xC099? Fail both!
+    orig_set = cb_roll.set_data
+
+    def fail_setup_then_partial_rollback(fmt, val):
+        if fmt == 13 and val == "Dictation":
+            cb_roll.fail_formats_on_set = {0xC099}
+            cb_roll.on_close = lambda: cb_roll.external_copy("Racing during rollback close", pid=999)
+            raise OSError("setup write failed")
+        return orig_set(fmt, val)
+
+    monkeypatch.setattr(cb_roll, "set_data", fail_setup_then_partial_rollback)
+    res_roll = vt.paste("Dictation")
+    cb_roll.fail_formats_on_set.clear()
+    assert res_roll != True  # noqa: E712
+    assert tapped_roll == []
+    assert vt.wait_pending_restores(timeout=1.0) is True
+    assert cb_roll.data.get(13) == "Racing during rollback close"
+
+    # Case C: Setup rollback raises inside restore_open() leaving unprovable ownership -> never reports restored!
+    vt.clear_pending_restore_state()
+    cb_err = FakeClipboard({13: "Unknown", 0xC099: b"aux"})
+    wire_fake_clipboard(monkeypatch, cb_err)
+    orig_set2 = cb_err.set_data
+
+    def fail_setup_and_owner_mark(fmt, val):
+        if fmt == 13 and val == "Dictation":
+            raise OSError("setup fail")
+        if fmt == vt._cf_paste_owner and cb_err.empty_calls >= 2:
+            raise OSError("cannot mark owner")
+        return orig_set2(fmt, val)
+
+    monkeypatch.setattr(cb_err, "set_data", fail_setup_and_owner_mark)
+    cb_err.fail_formats_on_set = {0xC099}
+    warnings_err = []
+    res_err = vt.paste("Dictation", on_restore_failed=lambda r: warnings_err.append(r))
+    assert res_err != True  # noqa: E712
+    assert vt.wait_pending_restores(timeout=1.0) is False
+    assert warnings_err, "Unprovable rollback ownership must warn rather than claim success"
+
+
+def test_final_2_exact_selection_caret_utf16_and_readonly_teach(monkeypatch):
+    # Case A: Native Win32 Edit UTF-16 emoji offset, collapsed caret motion, WM_GETTEXT failure -> unreadable, ES_READONLY
+    # "Hi " (3) + "🚀" (2 UTF-16 units) + " " (1) = offset 6..9 -> "cat"
+    state = {"start": 6, "end": 9, "text": "Hi 🚀 cat dog", "fail_text": False, "style": 0}
+
+    class FakeUser32:
+        def GetClassNameW(self, hwnd, buf, n):
+            buf.value = "Edit"
+            return 4
+
+        def GetWindowLongW(self, hwnd, idx):
+            return state["style"]
+
+        def SendMessageTimeoutW(self, hwnd, msg, wp, lp, flags, timeout, res):
+            raw_u16 = state["text"].encode("utf-16-le")
+            u16_len = len(raw_u16) // 2
+            if msg == commands._EM_GETSEL:
+                ctypes.cast(wp, ctypes.POINTER(ctypes.c_ulong))[0] = state["start"]
+                ctypes.cast(lp, ctypes.POINTER(ctypes.c_ulong))[0] = state["end"]
+                return 1
+            if msg == commands._EM_GETPASSWORDCHAR:
+                return 1
+            if msg == commands._WM_GETTEXTLENGTH:
+                ctypes.cast(res, ctypes.POINTER(ctypes.c_size_t))[0] = u16_len
+                return 0 if state["fail_text"] else 1
+            if msg == commands._WM_GETTEXT:
+                if state["fail_text"]:
+                    return 0
+                addr = lp.value if hasattr(lp, "value") else lp
+                units = [int.from_bytes(raw_u16[i:i + 2], "little") for i in range(0, len(raw_u16), 2)] + [0]
+                buf_arr = (ctypes.c_uint16 * len(units)).from_address(addr)
+                for i, u in enumerate(units):
+                    buf_arr[i] = u
+                return 1
+            return 0
+
+    monkeypatch.setattr(ctypes.windll, "user32", FakeUser32())
+    snap_cat = commands._native_edit_snapshot(123)
+    # "Hi " (3) + "🚀" (2 UTF-16 units) = offset 5..8 -> exact "cat"!
+    assert snap_cat["selection_probe_id"] == commands.selection_identity("cat")
+
+    # Collapsed caret movement must change selection_state!
+    state["start"] = state["end"] = 5
+    snap_caret1 = commands._native_edit_snapshot(123)
+    state["start"] = state["end"] = 9
+    snap_caret2 = commands._native_edit_snapshot(123)
+    assert snap_caret1["selection_state"][0] == "none"
+    assert snap_caret1["selection_state"] != snap_caret2["selection_state"]
+
+    # Read failure must return ("unreadable", None), never "span:lo:hi"!
+    state["start"], state["end"] = 6, 9
+    state["fail_text"] = True
+    snap_fail = commands._native_edit_snapshot(123)
+    assert snap_fail["selection_state"] == ("unreadable", None)
+
+    # Read-only field must fail editable target check!
+    state["fail_text"] = False
+    state["style"] = 0x0800  # ES_READONLY
+    snap_ro = commands._native_edit_snapshot(123)
+    assert snap_ro["is_read_only"] is True
+    tool = make_tool(monkeypatch)
+    assert tool._field_problem(snap_ro, snap_ro) is not None
+
+    # Case B: Chrome/UIA _query_uia_focus_direct distinguishes equal words at different positions,
+    # detects suffix changes >12k chars, and preserves collapsed caret position!
+    long_prefix = "a" * 12005
+    doc_state = {"text": "hello middle hello", "sel_start": 0, "sel_end": 5, "read_only": False}
+
+    class FakeTextRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+
+        def clone(self):
+            return FakeTextRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def get_text(self, max_len):
+            txt = doc_state["text"][self.s:self.e]
+            return txt if max_len < 0 else txt[:max_len]
+
+    snap_uia_1 = commands._query_uia_focus_from_objs(
+        runtime_id=(1, 2, 3),
+        is_password=False,
+        is_read_only=lambda: doc_state["read_only"],
+        get_doc_range=lambda: FakeTextRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeTextRange(doc_state["sel_start"], doc_state["sel_end"])],
+    )
+    doc_state["sel_start"], doc_state["sel_end"] = 13, 18  # Second "hello"!
+    snap_uia_2 = commands._query_uia_focus_from_objs(
+        runtime_id=(1, 2, 3),
+        is_password=False,
+        is_read_only=lambda: doc_state["read_only"],
+        get_doc_range=lambda: FakeTextRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeTextRange(doc_state["sel_start"], doc_state["sel_end"])],
+    )
+    assert snap_uia_1["selection_state"] != snap_uia_2["selection_state"]
+
+    # Changed suffix past 12,000 chars:
+    doc_state["text"] = long_prefix + "1"
+    doc_state["sel_start"], doc_state["sel_end"] = 0, len(doc_state["text"])
+    snap_long1 = commands._query_uia_focus_from_objs(
+        runtime_id=(1, 2, 3), is_password=False, is_read_only=lambda: False,
+        get_doc_range=lambda: FakeTextRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeTextRange(doc_state["sel_start"], doc_state["sel_end"])],
+    )
+    doc_state["text"] = long_prefix + "2"
+    doc_state["sel_end"] = len(doc_state["text"])
+    snap_long2 = commands._query_uia_focus_from_objs(
+        runtime_id=(1, 2, 3), is_password=False, is_read_only=lambda: False,
+        get_doc_range=lambda: FakeTextRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeTextRange(doc_state["sel_start"], doc_state["sel_end"])],
+    )
+    assert snap_long1["selection_state"] != snap_long2["selection_state"]
+
+    # Collapsed caret position in UIA:
+    doc_state["text"] = "hello middle hello"
+    snap_c1 = commands._query_uia_focus_from_objs(
+        runtime_id=(1, 2, 3), is_password=False, is_read_only=lambda: False,
+        get_doc_range=lambda: FakeTextRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeTextRange(2, 2)],
+    )
+    snap_c2 = commands._query_uia_focus_from_objs(
+        runtime_id=(1, 2, 3), is_password=False, is_read_only=lambda: False,
+        get_doc_range=lambda: FakeTextRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeTextRange(10, 10)],
+    )
+    assert snap_c1["selection_state"][0] == "none"
+    assert snap_c1["selection_state"] != snap_c2["selection_state"]
+
+    # Case C: Same-field selection drift DURING Teach capture -> must clear context and refuse replace!
+    pasted = []
+    tool2 = make_tool(monkeypatch, pasted)
+    teach_state = {"step": 0}
+    monkeypatch.setattr(tool2, "ui", SimpleNamespace(put=lambda fn: setattr(tool2, "_ui_cb", fn)))
+    monkeypatch.setattr(vt, "bring_to_front", lambda hwnd, tries=10: True)
+
+    def teach_front():
+        teach_state["step"] += 1
+        sel = ("selected", "0:4:orig") if teach_state["step"] <= 2 else ("selected", "10:14:drifted")
+        return verified_win(selection_state=sel)
+
+    monkeypatch.setattr(tool2, "_front_window", teach_front)
+
+    def fake_capture(t):
+        t.capture.context = dict(verified_win(selection_state=("selected", "10:14:drifted")), selection="word", selection_id=commands.selection_identity("word"))
+
+    monkeypatch.setattr(tool2, "_capture", fake_capture)
+    seen_teach = []
+    monkeypatch.setattr(vt, "TeachWindow", lambda root, sel, tgt, cb: seen_teach.append((sel, tgt, cb)))
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    monkeypatch.setattr(vt.win32api, "GetAsyncKeyState", lambda vk: 0)
+    t_job = vt.Trigger("teach", "alt_l", True)
+    t_job.target = 10
+    t_job.app = verified_win(selection_state=("selected", "0:4:orig"))
+    tool2._teach(t_job)
+    tool2._ui_cb()
+    assert seen_teach and seen_teach[0][0] == "", "Teach must clear captured selection when selection changed across capture"
+
+
+def test_final_3_reopen_revalidation_and_single_char_fallback(monkeypatch):
+    # Case A: Focus changes while paste() waits on clipboard reopen -> aborts BEFORE pressing Ctrl and restores clipboard!
+    cb = FakeClipboard({13: "Original"})
+    wire_fake_clipboard(monkeypatch, cb)
+    orig_open = cb.open
+    probe_state = {"focused_a": True}
+    open_calls = {"n": 0}
+
+    def slow_open_then_drift():
+        open_calls["n"] += 1
+        if open_calls["n"] == 2:
+            probe_state["focused_a"] = False  # Focus switched while reopening clipboard before Ctrl+V!
+        return orig_open()
+
+    monkeypatch.setattr(cb, "open", slow_open_then_drift)
+    for mod in (vt.win32clipboard, commands.win32clipboard):
+        monkeypatch.setattr(mod, "OpenClipboard", slow_open_then_drift)
+
+    ctrl_entered = []
+
+    class FakeKb:
+        def pressed(self, k):
+            ctrl_entered.append(k)
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+        def tap(self, k):
+            raise AssertionError("tap must not be called")
+
+    monkeypatch.setattr(vt.keyboard, "Controller", FakeKb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    res = vt.paste("Dictation", should_continue=lambda: probe_state["focused_a"])
+    assert res is False
+    assert ctrl_entered == [], "Must revalidate should_continue() AFTER _open_clipboard wait before Ctrl press"
+    assert cb.data == {13: "Original"}
+
+    # Case B: _send_unicode_text checks focus BEFORE EVERY CHARACTER -> switch after char 1 of "Hello" sends 0 suffix!
+    cb_bmp = FakeClipboard({2: 987654})
+    wire_fake_clipboard(monkeypatch, cb_bmp)
+    tool = make_tool(monkeypatch)
+    browser = {
+        "hwnd": 500, "app_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "title": "Workspace - Google Chrome", "focus": 505, "pid": 300,
+        "probe": {"field_id": ("uia", "a"), "selection_state": ("none", "0:0:init"), "is_password": False, "is_read_only": False},
+        "a": "", "b": "",
+    }
+    _wire_window_probe_env(monkeypatch, lambda: browser, [])
+
+    def on_char_switch(ch, so_far):
+        if browser["probe"]["field_id"] == ("uia", "a"):
+            browser["a"] += ch
+        else:
+            browser["b"] += ch
+        browser["probe"] = {"field_id": ("uia", "b"), "selection_state": ("none", "0:0:other"), "is_password": False, "is_read_only": False}
+
+    si = wire_fake_send_input(monkeypatch, on_batch=on_char_switch)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    ok, _ = tool._deliver_now_result("Hello", 500, "dictation", dest=tool._front_window())
+    assert ok is False
+    assert si.text() == "H", "Must check focus before char 2, never waiting for chunk 16"
+    assert browser["a"] == "H" and browser["b"] == ""
+
+    # Case C: Midstream selection appearing inside same field stops immediately!
+    browser2 = {
+        "hwnd": 500, "app_path": "C:\\Windows\\System32\\notepad.exe",
+        "title": "Untitled - Notepad", "focus": 20, "pid": 100,
+        "probe": {"field_id": ("win32_edit", 20), "selection_state": ("none", "0:0:init"), "is_password": False, "is_read_only": False},
+    }
+    _wire_window_probe_env(monkeypatch, lambda: browser2, [])
+
+    def on_char_select(ch, so_far):
+        browser2["probe"]["selection_state"] = ("selected", "0:1:accidental")
+
+    si2 = wire_fake_send_input(monkeypatch, on_batch=on_char_select)
+    ok2, info2 = tool._deliver_now_result("Hello", 500, "dictation", dest=tool._front_window())
+    assert ok2 is False and info2 is not None
+    assert si2.text() == "H"
+
+
+def test_final_4_save_clipboard_delayed_format_and_same_pid_compete(monkeypatch):
+    # Case A: Clipboard with CF_UNICODETEXT + unreadable delayed format must return None (never discard delayed format)!
+    cb = FakeClipboard({13: "Original", 0xC100: b"delayed"}, owner_pid=100)
+    cb.fail_formats_on_get = {0xC100}
+    wire_fake_clipboard(monkeypatch, cb)
+    assert vt.save_clipboard() is None
+    got = commands.selected_text(cb.open, vt.save_clipboard, vt.restore_clipboard, target_pid=100)
+    assert got == "" and cb.data == {13: "Original", 0xC100: b"delayed"}
+
+    # Case B: Two copies from SAME pid=100 during settle delay -> reject & preserve newer copy!
+    cb2 = FakeClipboard({13: "Original"}, owner_pid=100)
+    wire_fake_clipboard(monkeypatch, cb2)
+
+    class TwoCopyKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+        def tap(self, k):
+            cb2.external_copy("First copy", pid=100)
+
+    monkeypatch.setattr(commands.keyboard, "Controller", TwoCopyKb)
+    sleeps = {"n": 0}
+    def second_copy_sleep(s):
+        sleeps["n"] += 1
+        if sleeps["n"] == 2:
+            cb2.external_copy("Second newer copy", pid=100)
+    monkeypatch.setattr(commands.time, "sleep", second_copy_sleep)
+    got2 = commands.selected_text(cb2.open, vt.save_clipboard, vt.restore_clipboard, target_pid=100)
+    assert got2 == "", "Two distinct same-PID copies must abort without consuming or overwriting newer copy"
+    assert cb2.data == {13: "Second newer copy"}
+
+    # Case C: Same-PID copied text mismatches independently probed selection -> reject & preserve copy!
+    cb3 = FakeClipboard({13: "Original"}, owner_pid=100)
+    wire_fake_clipboard(monkeypatch, cb3)
+
+    class WrongSamePidKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+        def tap(self, k):
+            cb3.external_copy("Auto-copied unrelated text", pid=100)
+
+    monkeypatch.setattr(commands.keyboard, "Controller", WrongSamePidKb)
+    monkeypatch.setattr(commands.time, "sleep", lambda s: None)
+    monkeypatch.setattr(commands, "window_info", lambda include_field=True: {
+        "app": "notepad.exe", "title": "Draft", "pid": 100, "hwnd": 10, "focus": 20,
+        "field_id": ("win32_edit", 20),
+        "selection_state": ("selected", "0:5:probe"),
+        "selection_probe_id": commands.selection_identity("alpha"),
+    })
+    ctx3 = commands.capture_context(cb3.open, vt.save_clipboard, vt.restore_clipboard)
+    assert ctx3["selection"] == ""
+    assert cb3.data == {13: "Auto-copied unrelated text"}
+
+    # Case D: Restore failure after valid capture propagates truthfully instead of ignored!
+    cb4 = FakeClipboard({13: "Original", 0xC055: b"aux"}, owner_pid=100)
+    wire_fake_clipboard(monkeypatch, cb4)
+    class GoodCopyKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+        def tap(self, k):
+            cb4.external_copy("alpha", pid=100)
+            cb4.fail_formats_on_set = {0xC055}
+    monkeypatch.setattr(commands.keyboard, "Controller", GoodCopyKb)
+    status = {}
+    got4 = commands.selected_text(cb4.open, vt.save_clipboard, vt.restore_clipboard, target_pid=100, status=status)
+    assert got4 == "alpha"
+    assert status.get("restored") is False
+
+
+def test_final_5_recovery_card_copy_failure_and_warning_preservation(monkeypatch):
+    # Case A: set_clipboard_text preserves prior clipboard on SetClipboardText failure and returns False!
+    cb = FakeClipboard({13: "Prior clip"})
+    wire_fake_clipboard(monkeypatch, cb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    monkeypatch.setattr(vt.win32clipboard, "SetClipboardText", lambda *a: (_ for _ in ()).throw(OSError("text write failed")))
+    assert vt.set_clipboard_text("Replacement text") is False
+    assert cb.data.get(13) == "Prior clip"
+
+    # Case B: Aborted paste + History off + _on_restore_failed must keep Copy button & recovery text intact!
+    tool = make_tool(monkeypatch)
+    vt.CONFIG["keep_history"] = False
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win())
+    cb2 = FakeClipboard({13: "Earlier clip"})
+    wire_fake_clipboard(monkeypatch, cb2)
+
+    class FailPasteKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+        def tap(self, k):
+            cb2.open_errors = [OSError("busy"), OSError("busy"), OSError("busy")]
+            raise RuntimeError("SendInput failed")
+
+    real_sleep = time.sleep
+    monkeypatch.setattr(vt.keyboard, "Controller", FailPasteKb)
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.005,))
+    monkeypatch.setattr(vt.time, "sleep", lambda s: real_sleep(0.001) if s < 0.1 else None)
+
+    tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+    run_jobs(tool)
+    vt.wait_pending_restores(timeout=1.0)
+
+    assert tool.cards
+    title, body, _ = tool.cards[-1]
+    assert "typed your words" not in body.lower(), "Must NEVER claim typed when paste aborted"
+    btns = button_map(tool.cards[-1])
+    assert "Copy" in btns
+    btns["Copy"]()
+    assert cb2.data.get(13) == "Fictional dictation."
+
+    # Case C: ResultCard action button must NOT close card when Copy returns False!
+    assert vt._card_button_action_keeps_open_on_false() is True
+
+
+def test_final_6_shutdown_during_delayed_paste_and_process_ownership(tmp_path, monkeypatch):
+    # Case A: Shutdown waits for in-flight paste registered BEFORE clipboard modification!
+    cb = FakeClipboard({13: "Original"})
+    wire_fake_clipboard(monkeypatch, cb)
+    in_paste = threading.Event()
+    release_paste = threading.Event()
+    notices = []
+    monkeypatch.setattr(vt, "notice", lambda txt: notices.append(txt))
+
+    class SlowKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+        def tap(self, k):
+            in_paste.set()
+            release_paste.wait(timeout=2.0)
+
+    real_sleep = time.sleep
+    monkeypatch.setattr(vt.keyboard, "Controller", SlowKb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: real_sleep(0.01) if s > 0.5 else None)
+
+    tool = make_tool(monkeypatch)
+    destroyed = []
+    tool.light.window = SimpleNamespace(destroy=lambda: destroyed.append("window"))
+    tool.light.root = SimpleNamespace(destroy=lambda: destroyed.append("root"))
+
+    worker_res = []
+    th = threading.Thread(target=lambda: worker_res.append(vt.paste("Temp dictation")), daemon=True)
+    th.start()
+    assert in_paste.wait(timeout=1.0)
+    threading.Timer(0.15, release_paste.set).start()
+    tool._quit()
+    th.join(timeout=2.0)
+    assert worker_res == [True]
+    assert cb.data == {13: "Original"}, "Quit must wait for in-flight paste to restore original clipboard"
+    assert notices == []
+
+    # Case B: Process-stop ownership in uninstall.ps1 ignores unrelated python processes & waits orderly first!
+    app_dir = tmp_path / "ChirpyProc"
+    temp_dir = tmp_path / "Temp"
+    appdata_dir = tmp_path / "AppData"
+    app_dir.mkdir()
+    temp_dir.mkdir()
+    shutil.copy2(UNINSTALL_PS1_PATH, app_dir / "uninstall.ps1")
+    (app_dir / ".voicetool-light-from-daily").write_text("1.1.1", encoding="utf-8")
+    (app_dir / "my-other.py").write_text("print('keep running')", encoding="utf-8")
+    state_file = tmp_path / "proc_state.json"
+    driver = tmp_path / "proc_driver.ps1"
+    driver.write_text(
+        f"""
+$ErrorActionPreference = 'Stop'
+$env:TEMP = '{str(temp_dir).replace("'", "''")}'
+$env:TMP = '{str(temp_dir).replace("'", "''")}'
+$env:APPDATA = '{str(appdata_dir).replace("'", "''")}'
+$global:MockState = [ordered]@{{ stopped_pids = @() }}
+$pyExe = '{str(app_dir / "python" / "pythonw.exe").replace("'", "''")}'
+$chirpyCmd = ('"' + $pyExe + '" -s -E "' + '{str(app_dir / "voicetool.py").replace("'", "''")}' + '"')
+$otherCmd = ('"' + '{str(app_dir / "python" / "python.exe").replace("'", "''")}' + '" "' + '{str(app_dir / "my-other.py").replace("'", "''")}' + '"')
+function Get-CimInstance {{
+    param($ClassName)
+    $all = @(
+        [PSCustomObject]@{{ Name = 'pythonw.exe'; ProcessId = 777001; ExecutablePath = $pyExe; CommandLine = $chirpyCmd; CreationDate = '20261214100000' }},
+        [PSCustomObject]@{{ Name = 'python.exe'; ProcessId = 888002; ExecutablePath = '{str(app_dir / "python" / "python.exe").replace("'", "''")}'; CommandLine = $otherCmd; CreationDate = '20261214100001' }}
+    )
+    return @($all | Where-Object {{ $_.ProcessId -notin $global:MockState.stopped_pids }})
+}}
+function Stop-Process {{
+    param($Id, [switch]$Force, $ErrorAction)
+    $global:MockState.stopped_pids += $Id
+}}
+function Start-Sleep {{ param([int]$Seconds = 0, [int]$Milliseconds = 0) }}
+function Get-ItemProperty {{ return $null }}
+function Remove-ItemProperty {{ }}
+try {{ & '{str(app_dir / "uninstall.ps1").replace("'", "''")}' -Yes }} finally {{
+    $global:MockState | ConvertTo-Json | Set-Content -LiteralPath '{str(state_file).replace("'", "''")}' -Encoding UTF8
+}}
+""",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver)],
+        cwd=str(tmp_path), capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    pstate = json.loads(state_file.read_text(encoding="utf-8-sig"))
+    assert 777001 in pstate.get("stopped_pids", [])
+    assert 888002 not in pstate.get("stopped_pids", []), "Unrelated script sharing python runtime must NEVER be killed!"
+    assert r"voicetool\.py" in (BASE_DIR / "app" / "Stop Chirpy.cmd").read_text(encoding="utf-8")
+    assert r"voicetool\.py" in (INSTALLER_DIR / "chirpy.iss").read_text(encoding="utf-8")
+
+
+def test_final_7_zip_setup_no_purge_and_uninstall_retry_preserves_edited(tmp_path):
+    setup_ps1 = (INSTALLER_DIR / "setup.ps1").read_text(encoding="utf-8")
+    assert "/MIR" not in setup_ps1, "setup.ps1 must never purge added files in python/models via robocopy /MIR"
+    assert "/E " in setup_ps1
+
+    # Simulated ZIP uninstall with edited ui/pc_overrides.js + locked Uninstall Chirpy.cmd on Pass 1 -> Pass 2 retry!
+    app_dir = tmp_path / "ChirpyEditedRetry"
+    temp_dir = tmp_path / "Temp"
+    appdata_dir = tmp_path / "AppData"
+    app_dir.mkdir()
+    temp_dir.mkdir()
+    shutil.copy2(UNINSTALL_PS1_PATH, app_dir / "uninstall.ps1")
+    (app_dir / ".voicetool-light-from-daily").write_text("1.1.1", encoding="utf-8")
+    (app_dir / "Uninstall Chirpy.cmd").write_text("@echo off\r\n", encoding="utf-8")
+    (app_dir / "ui").mkdir()
+    edited_js = app_dir / "ui" / "pc_overrides.js"
+    edited_js.write_text("/* user custom */", encoding="utf-8")
+    orig_js_sha = hashlib.sha256(b"/* shipped */").hexdigest()
+    exe_sha = hashlib.sha256(b"exe").hexdigest()
+    (app_dir / "python").mkdir()
+    (app_dir / "python" / "pythonw.exe").write_bytes(b"exe")
+    (app_dir / ".chirpy-owned.tsv").write_text(
+        f"ui/pc_overrides.js\t{orig_js_sha}\npython/pythonw.exe\t{exe_sha}\n",
+        encoding="utf-8",
+    )
+
+    rc1, out1, _ = _run_real_uninstall_ps1(
+        tmp_path, app_dir, temp_dir, appdata_dir, locked_rel_paths=("Uninstall Chirpy.cmd",)
+    )
+    assert rc1 == 1, out1
+    assert (app_dir / ".chirpy-owned.tsv").exists(), "Manifest MUST remain across retry so edited files stay protected"
+    assert edited_js.read_text(encoding="utf-8") == "/* user custom */"
+
+    rc2, out2, _ = _run_real_uninstall_ps1(tmp_path, app_dir, temp_dir, appdata_dir)
+    assert rc2 == 0, out2
+    assert edited_js.read_text(encoding="utf-8") == "/* user custom */", (
+        "Retry Pass 2 MUST preserve user-edited ui/pc_overrides.js!"
+    )
+
+
+def test_neon_b1_iss_and_sitecustomize_prevent_and_clean_runtime_pycache():
+    iss_text = ISS_PATH.read_text(encoding="utf-8")
+    assert "CleanOwnedRuntimePycache" in iss_text, (
+        "Inno uninstaller must clean runtime python\\...\\__pycache__ before deleting Marker"
+    )
+    sc_text = (INSTALLER_DIR / "sitecustomize.py").read_text(encoding="utf-8")
+    assert "dont_write_bytecode = True" in sc_text
+
+
+def test_neon_b2_unicode_fallback_completes_when_notepad_untitled_tab_renames(monkeypatch):
+    cb = FakeClipboard({2: 987654})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool = make_tool(monkeypatch)
+    editor = {
+        "hwnd": 10,
+        "app_path": "C:\\Program Files\\WindowsApps\\Microsoft.WindowsNotepad\\Notepad.exe",
+        "title": "Untitled - Notepad",
+        "focus": 20,
+        "pid": 100,
+        "probe": {
+            "field_id": ("uia", "TextBox"),
+            "selection_state": ("none", "caret:0:0:e3b0c44298fc:e3b0c44298fc"),
+            "is_password": False,
+            "is_read_only": False,
+        },
+    }
+    _wire_window_probe_env(monkeypatch, lambda: editor, [])
+
+    def rename_tab_and_advance(chunk, so_far):
+        # Windows 11 Store Notepad dynamically renames an untitled tab to the first words as typed!
+        editor["title"] = f"{so_far[:16]} - Notepad"
+        u16 = len(so_far.encode("utf-16-le")) // 2
+        editor["probe"]["selection_state"] = ("none", f"caret:{u16}:{u16}:p:d")
+
+    si = wire_fake_send_input(monkeypatch, on_batch=rename_tab_and_advance)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    sample = "Today, hello world inside untitled Notepad tab"
+    ok, card_info = tool._deliver_now_result(sample, 10, "dictation", dest=tool._front_window())
+    assert ok is True and card_info is None
+    assert si.text() == sample
+
+
+def test_neon_b3_teach_unverified_and_save_fail_never_claims_saved(monkeypatch, isolated_env):
+    pasted = []
+    tool = make_tool(monkeypatch, pasted)
+    monkeypatch.setattr(vt, "bring_to_front", lambda hwnd, tries=10: True)
+    monkeypatch.setattr(corrections, "add_saved", lambda *a, **k: {"saved": False, "failed": True, "error": "disk full", "kept": None})
+    copied = []
+    monkeypatch.setattr(vt, "set_clipboard_text", lambda txt: copied.append(txt))
+
+    unverified_ctx = {"app": "notepad.exe", "title": "Draft", "hwnd": 10, "focus": 101, "selection": ""}
+    tool._learn_typed("cube ernest", "Kubernetes", 10, "cube ernest", context=unverified_ctx)
+    assert pasted == []
+    assert tool.cards
+    title, body, _ = tool.cards[-1]
+    assert title == "Couldn't save"
+    assert "saved your fix" not in body.lower(), f"Contradictory saved claim in failure card: {body!r}"
+    assert "Copy" in button_map(tool.cards[-1])
+    button_map(tool.cards[-1])["Copy"]()
+    assert copied == ["Kubernetes"]

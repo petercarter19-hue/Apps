@@ -189,9 +189,13 @@ function Remove-OwnedFile([string]$baseDir, [string]$filePath, [string]$label, [
         if (-not (Test-IsChildPath $baseDir $filePath)) { Add-Failure $label; return }
         $info = Get-Item -LiteralPath $filePath -Force
         if (($info -isnot [IO.FileInfo]) -or (-not (Test-NotReparsePoint $info))) { Add-Failure $label; return }
-        if ($VerifyManifestHash -and $hasManifest -and $ownedManifest.ContainsKey($label)) {
-            $actual = Get-FileSha256Hex $info.FullName
-            if ($actual -ine $ownedManifest[$label]) { return }
+        if ($VerifyManifestHash -and $hasManifest) {
+            if ($ownedManifest.ContainsKey($label)) {
+                $actual = Get-FileSha256Hex $info.FullName
+                if ($actual -ine $ownedManifest[$label]) { return }
+            } elseif (-not $label.EndsWith('.pyc', [StringComparison]::OrdinalIgnoreCase)) {
+                return
+            }
         }
         if ($info.IsReadOnly) { $info.IsReadOnly = $false }
         [IO.File]::Delete($info.FullName)
@@ -322,12 +326,50 @@ function Remove-OwnedRuntimeTree([string]$baseDir, [string]$runtimeDir) {
     }
 }
 
+function Get-OwnedChirpyProcesses([string]$baseDir) {
+    $norm = [IO.Path]::GetFullPath($baseDir).TrimEnd('\')
+    return @(Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -in 'python.exe', 'pythonw.exe' -and $_.ExecutablePath -and $_.CommandLine -and
+        $_.ExecutablePath.StartsWith($norm + '\python\', [StringComparison]::OrdinalIgnoreCase) -and
+        ($_.CommandLine -match '(?i)(?:^|[\s"\\/])(voicetool\.py|light_start\.py)(?:$|[\s"])')
+    })
+}
+
 try {
-    Get-CimInstance Win32_Process | Where-Object {
-        $_.Name -in 'python.exe', 'pythonw.exe' -and $_.ExecutablePath -and
-        $_.ExecutablePath.StartsWith($dir + '\python\', [StringComparison]::OrdinalIgnoreCase) } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Seconds 1
+    $matched = @(Get-OwnedChirpyProcesses $dir)
+    if ($matched.Count) {
+        try {
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($dir.ToLowerInvariant()))) -replace '-', '').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }
+            $ev = $null
+            if ([Threading.EventWaitHandle]::TryOpenExisting(('Local\Chirpy-Stop-' + $hex), [ref]$ev)) {
+                try { [void]$ev.Set() } finally { $ev.Dispose() }
+            }
+        } catch { }
+        foreach ($p in $matched) {
+            try {
+                $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+                if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+            } catch { }
+        }
+        for ($i = 0; $i -lt 30; $i++) {
+            $cur = @(Get-OwnedChirpyProcesses $dir)
+            $alive = @($matched | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+            if (-not $alive.Count) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        foreach ($m in $matched) {
+            $c = @(Get-OwnedChirpyProcesses $dir) | Where-Object {
+                $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
+                $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
+            } | Select-Object -First 1
+            if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+        }
+        Start-Sleep -Milliseconds 300
+        $rem = @(Get-OwnedChirpyProcesses $dir)
+        $stuck = @($matched | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+        if ($stuck.Count) { Add-Failure 'running Chirpy process' }
+    }
 } catch {
     Add-Failure 'running Chirpy process'
 }
@@ -451,20 +493,17 @@ if (Test-Path -LiteralPath $modelsRoot) {
 Remove-OwnedRuntimeTree $dir (Join-Path $dir 'python')
 
 if ($failed.Count -eq 0) {
-    Remove-OwnedFile $dir (Join-Path $dir $manifestName) $manifestName
-    if ($failed.Count -eq 0) {
-        Remove-OwnedFile $dir (Join-Path $dir 'Uninstall Chirpy.cmd') 'Uninstall Chirpy.cmd'
-    }
-    if ($failed.Count -eq 0) {
-        $scriptPath = Join-Path $dir 'uninstall.ps1'
-        $canDelScript = Test-CanRemoveOwnedFile $dir $scriptPath 'uninstall.ps1'
-        $canDelMarker = Test-CanRemoveOwnedFile $dir $markerPath $markerName
-        if ($canDelScript -and $canDelMarker) {
-            Remove-OwnedFile $dir $scriptPath 'uninstall.ps1'
-            if ($failed.Count -eq 0) {
-                Remove-OwnedFile $dir $markerPath $markerName
-            }
-        }
+    $cmdPath = Join-Path $dir 'Uninstall Chirpy.cmd'
+    $scriptPath = Join-Path $dir 'uninstall.ps1'
+    $canDelManifest = Test-CanRemoveOwnedFile $dir $manifestPath $manifestName
+    $canDelCmd = Test-CanRemoveOwnedFile $dir $cmdPath 'Uninstall Chirpy.cmd'
+    $canDelScript = Test-CanRemoveOwnedFile $dir $scriptPath 'uninstall.ps1'
+    $canDelMarker = Test-CanRemoveOwnedFile $dir $markerPath $markerName
+    if ($canDelManifest -and $canDelCmd -and $canDelScript -and $canDelMarker) {
+        Remove-OwnedFile $dir $manifestPath $manifestName
+        if ($failed.Count -eq 0) { Remove-OwnedFile $dir $cmdPath 'Uninstall Chirpy.cmd' }
+        if ($failed.Count -eq 0) { Remove-OwnedFile $dir $scriptPath 'uninstall.ps1' }
+        if ($failed.Count -eq 0) { Remove-OwnedFile $dir $markerPath $markerName }
     }
 }
 

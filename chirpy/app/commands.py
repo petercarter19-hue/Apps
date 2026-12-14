@@ -83,6 +83,8 @@ _IID_IUIA_TEXT = _make_guid(0x32EBA289, 0x3583, 0x42C9, (0x9C, 0x59, 0x3B, 0x6D,
 
 _UIA_VALUE_PATTERN_ID = 10002
 _UIA_TEXT_PATTERN_ID = 10014
+_GWL_STYLE = -16
+_ES_READONLY = 0x0800
 
 
 def _com_vtable_fn(ptr, slot, restype, *argtypes):
@@ -147,21 +149,196 @@ def _read_uia_runtime_id(elem, oleaut32):
                 pass
 
 
-def _query_uia_focus_direct(uia_ptr, oleaut32):
-    """Read focused element RuntimeId, password/read-only flags, and TextPattern selection state."""
+class _ComTextRange:
+    """Thin wrapper around an IUIAutomationTextRange COM pointer."""
+
+    def __init__(self, ptr, oleaut32):
+        self.ptr = ptr
+        self.oleaut32 = oleaut32
+
+    def clone(self):
+        cloned = ctypes.c_void_p()
+        fn = _com_vtable_fn(self.ptr, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
+        if int(fn(self.ptr, ctypes.byref(cloned))) != 0 or not cloned.value:
+            return None
+        return _ComTextRange(cloned, self.oleaut32)
+
+    def compare_endpoints(self, src_end, target, target_end):
+        res = ctypes.c_int(0)
+        fn = _com_vtable_fn(self.ptr, 5, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int))
+        if int(fn(self.ptr, src_end, target.ptr, target_end, ctypes.byref(res))) != 0:
+            raise RuntimeError("CompareEndpoints failed")
+        return int(res.value)
+
+    def move_endpoint_by_range(self, end_id, target, target_end):
+        fn = _com_vtable_fn(self.ptr, 15, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+        if int(fn(self.ptr, end_id, target.ptr, target_end)) != 0:
+            raise RuntimeError("MoveEndpointByRange failed")
+
+    def get_text(self, max_len=-1):
+        bstr = ctypes.c_void_p()
+        fn = _com_vtable_fn(self.ptr, 12, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+        if int(fn(self.ptr, int(max_len), ctypes.byref(bstr))) != 0:
+            return None
+        return _read_bstr(bstr, self.oleaut32)
+
+    def release(self):
+        _com_release(self.ptr)
+        self.ptr = None
+
+
+def _short_u16_hash(text):
+    raw = (text or "").encode("utf-16-le", "surrogatepass")
+    return len(raw) // 2, hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=None, get_doc_range=None, get_sel_ranges=None):
+    """Build verified UIA field identity, editability, caret offset, and full range selection state."""
     out = {}
+    if runtime_id != "":
+        out["field_id"] = runtime_id
+    if is_password is not None:
+        out["is_password"] = bool(is_password)
+    ro_val = is_read_only() if callable(is_read_only) else is_read_only
+    if ro_val is not None:
+        out["is_read_only"] = bool(ro_val)
+    if get_sel_ranges is None:
+        return out
+    try:
+        ranges = get_sel_ranges()
+    except Exception:
+        out["selection_state"] = ("unreadable", None)
+        return out
+    if ranges is None:
+        return out
+    if len(ranges) <= 0:
+        if get_doc_range is not None and not out.get("is_password"):
+            try:
+                doc_rng = get_doc_range()
+            except Exception:
+                doc_rng = None
+            if doc_rng is not None:
+                try:
+                    doc_txt = doc_rng.get_text(-1)
+                    if doc_txt is None:
+                        out["selection_state"] = ("unreadable", None)
+                    else:
+                        doc_len, doc_hash = _short_u16_hash(doc_txt)
+                        out["selection_state"] = ("none", f"doc:0:{doc_len}:empty:{doc_hash}")
+                    return out
+                except Exception:
+                    out["selection_state"] = ("unreadable", None)
+                    return out
+                finally:
+                    if hasattr(doc_rng, "release"):
+                        doc_rng.release()
+        out["selection_state"] = ("none", None)
+        return out
+
+    doc_rng = None
+    if get_doc_range is not None:
+        try:
+            doc_rng = get_doc_range()
+        except Exception:
+            doc_rng = None
+    try:
+        sigs = []
+        selected_texts = []
+        unreadable = False
+        nonempty = False
+        first_collapsed = None
+        for rng in ranges[:32]:
+            if rng is None:
+                unreadable = True
+                break
+            try:
+                if rng.compare_endpoints(0, rng, 1) == 0:
+                    if first_collapsed is None:
+                        first_collapsed = rng
+                    continue
+                nonempty = True
+                if out.get("is_password"):
+                    sigs.append(None)
+                    continue
+                txt = rng.get_text(-1)
+                if txt is None or doc_rng is None:
+                    sigs.append(None)
+                    continue
+                prefix_rng = doc_rng.clone()
+                if prefix_rng is None:
+                    sigs.append(None)
+                    continue
+                try:
+                    prefix_rng.move_endpoint_by_range(1, rng, 0)
+                    prefix_txt = prefix_rng.get_text(-1)
+                finally:
+                    if hasattr(prefix_rng, "release"):
+                        prefix_rng.release()
+                if prefix_txt is None:
+                    sigs.append(None)
+                    continue
+                lo, p_hash = _short_u16_hash(prefix_txt)
+                sel_u16 = len(txt.encode("utf-16-le", "surrogatepass")) // 2
+                sel_id = selection_identity(txt)
+                sigs.append(f"{lo}:{lo + sel_u16}:{p_hash}:{sel_id}")
+                selected_texts.append((txt, sel_id))
+            except Exception:
+                unreadable = True
+                break
+        if unreadable:
+            out["selection_state"] = ("unreadable", None)
+        elif not nonempty:
+            if out.get("is_password"):
+                out["selection_state"] = ("none", None)
+            elif first_collapsed is not None and doc_rng is not None:
+                prefix_rng = doc_rng.clone()
+                if prefix_rng is None:
+                    out["selection_state"] = ("unreadable", None)
+                else:
+                    try:
+                        prefix_rng.move_endpoint_by_range(1, first_collapsed, 0)
+                        prefix_txt = prefix_rng.get_text(-1)
+                        doc_txt = doc_rng.get_text(-1)
+                        if prefix_txt is None or doc_txt is None:
+                            out["selection_state"] = ("unreadable", None)
+                        else:
+                            pos, p_hash = _short_u16_hash(prefix_txt)
+                            doc_len, d_hash = _short_u16_hash(doc_txt)
+                            out["selection_state"] = ("none", f"caret:{pos}:{doc_len}:{p_hash}:{d_hash}")
+                    except Exception:
+                        out["selection_state"] = ("unreadable", None)
+                    finally:
+                        if hasattr(prefix_rng, "release"):
+                            prefix_rng.release()
+            else:
+                out["selection_state"] = ("none", None)
+        elif any(s is None for s in sigs) or len(ranges) > 32:
+            out["selection_state"] = ("selected", None)
+        else:
+            combined = sigs[0] if len(sigs) == 1 else f"{len(sigs)}:" + "|".join(sigs)
+            out["selection_state"] = ("selected", combined)
+            if len(selected_texts) == 1 and selected_texts[0][0].strip():
+                out["selection_probe_id"] = selected_texts[0][1]
+    finally:
+        if doc_rng is not None and hasattr(doc_rng, "release"):
+            doc_rng.release()
+    return out
+
+
+def _query_uia_focus_direct(uia_ptr, oleaut32):
+    """Read focused element RuntimeId, password/read-only flags, and exact TextPattern state."""
     elem = ctypes.c_void_p()
     try:
         get_focus = _com_vtable_fn(uia_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
         if int(get_focus(uia_ptr, ctypes.byref(elem))) != 0 or not elem.value:
-            return out
+            return {}
         rid = _read_uia_runtime_id(elem, oleaut32)
-        if rid != "":
-            out["field_id"] = rid
+        pw_val = None
         pw = wintypes.BOOL(0)
         get_pw = _com_vtable_fn(elem, 35, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
         if int(get_pw(elem, ctypes.byref(pw))) == 0:
-            out["is_password"] = bool(pw.value)
+            pw_val = bool(pw.value)
+        ro_val = None
         vp = ctypes.c_void_p()
         get_pat = _com_vtable_fn(elem, 14, ctypes.c_long, ctypes.c_int, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))
         if int(get_pat(elem, _UIA_VALUE_PATTERN_ID, ctypes.byref(_IID_IUIA_VALUE), ctypes.byref(vp))) == 0 and vp.value:
@@ -169,76 +346,61 @@ def _query_uia_focus_direct(uia_ptr, oleaut32):
                 ro = wintypes.BOOL(0)
                 get_ro = _com_vtable_fn(vp, 5, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
                 if int(get_ro(vp, ctypes.byref(ro))) == 0:
-                    out["is_read_only"] = bool(ro.value)
+                    ro_val = bool(ro.value)
             finally:
                 _com_release(vp)
         tp = ctypes.c_void_p()
         if int(get_pat(elem, _UIA_TEXT_PATTERN_ID, ctypes.byref(_IID_IUIA_TEXT), ctypes.byref(tp))) == 0 and tp.value:
-            ranges = ctypes.c_void_p()
+            owned_ranges = []
             try:
-                get_sel = _com_vtable_fn(tp, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
-                if int(get_sel(tp, ctypes.byref(ranges))) != 0 or not ranges.value:
-                    out["selection_state"] = ("unreadable", None)
-                else:
+                def get_doc_range():
+                    dr = ctypes.c_void_p()
+                    get_doc = _com_vtable_fn(tp, 7, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
+                    if int(get_doc(tp, ctypes.byref(dr))) != 0 or not dr.value:
+                        return None
+                    return _ComTextRange(dr, oleaut32)
+
+                def get_sel_ranges():
+                    ranges = ctypes.c_void_p()
+                    get_sel = _com_vtable_fn(tp, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
+                    if int(get_sel(tp, ctypes.byref(ranges))) != 0 or not ranges.value:
+                        raise RuntimeError("GetSelection failed")
                     try:
                         cnt = ctypes.c_int(0)
                         get_len = _com_vtable_fn(ranges, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))
                         if int(get_len(ranges, ctypes.byref(cnt))) != 0:
-                            out["selection_state"] = ("unreadable", None)
-                        elif cnt.value <= 0:
-                            out["selection_state"] = ("none", None)
-                        else:
-                            get_el = _com_vtable_fn(ranges, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
-                            sigs = []
-                            unreadable = False
-                            nonempty = False
-                            for idx in range(min(int(cnt.value), 32)):
-                                rng = ctypes.c_void_p()
-                                if int(get_el(ranges, idx, ctypes.byref(rng))) != 0 or not rng.value:
-                                    unreadable = True
-                                    break
-                                try:
-                                    cmp_res = ctypes.c_int(0)
-                                    cmp_fn = _com_vtable_fn(rng, 5, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int))
-                                    if int(cmp_fn(rng, 0, rng, 1, ctypes.byref(cmp_res))) != 0:
-                                        unreadable = True
-                                        break
-                                    if cmp_res.value == 0:
-                                        continue
-                                    nonempty = True
-                                    if out.get("is_password"):
-                                        sigs.append(None)
-                                        continue
-                                    bstr = ctypes.c_void_p()
-                                    get_txt = _com_vtable_fn(rng, 12, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
-                                    if int(get_txt(rng, SELECTION_LIMIT, ctypes.byref(bstr))) == 0:
-                                        txt = _read_bstr(bstr, oleaut32)
-                                        if txt is None:
-                                            sigs.append(None)
-                                        else:
-                                            sigs.append(selection_identity(txt) if txt.strip() else f"ws:{len(txt)}")
-                                    else:
-                                        sigs.append(None)
-                                finally:
-                                    _com_release(rng)
-                            if unreadable:
-                                out["selection_state"] = ("unreadable", None)
-                            elif not nonempty:
-                                out["selection_state"] = ("none", None)
-                            elif any(s is None for s in sigs) or int(cnt.value) > 32:
-                                out["selection_state"] = ("selected", None)
-                            else:
-                                combined = sigs[0] if len(sigs) == 1 else f"{len(sigs)}:" + "|".join(sigs)
-                                out["selection_state"] = ("selected", combined)
+                            raise RuntimeError("Length failed")
+                        if cnt.value <= 0:
+                            return []
+                        get_el = _com_vtable_fn(ranges, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+                        out_ranges = []
+                        for idx in range(min(int(cnt.value), 33)):
+                            rng = ctypes.c_void_p()
+                            if int(get_el(ranges, idx, ctypes.byref(rng))) != 0 or not rng.value:
+                                raise RuntimeError("GetElement failed")
+                            wrapped = _ComTextRange(rng, oleaut32)
+                            owned_ranges.append(wrapped)
+                            out_ranges.append(wrapped)
+                        return out_ranges
                     finally:
                         _com_release(ranges)
+
+                return _query_uia_focus_from_objs(
+                    runtime_id=rid,
+                    is_password=pw_val,
+                    is_read_only=ro_val,
+                    get_doc_range=get_doc_range,
+                    get_sel_ranges=get_sel_ranges,
+                )
             finally:
+                for wr in owned_ranges:
+                    wr.release()
                 _com_release(tp)
+        return _query_uia_focus_from_objs(runtime_id=rid, is_password=pw_val, is_read_only=ro_val)
     except Exception:
-        pass
+        return {}
     finally:
         _com_release(elem)
-    return out
 
 
 class _UiaWorker:
@@ -312,7 +474,7 @@ _UIA_WORKER = _UiaWorker()
 
 
 def _native_edit_snapshot(focus_hwnd):
-    """Query native Win32 Edit field identity, selection offsets/digest, and password state."""
+    """Query native Win32 Edit field identity, UTF-16 caret/selection offsets & digest, password and read-only state."""
     if not focus_hwnd:
         return {}
     try:
@@ -321,37 +483,66 @@ def _native_edit_snapshot(focus_hwnd):
         if not user32.GetClassNameW(wintypes.HWND(focus_hwnd), buf, 64) or buf.value.lower() != "edit":
             return {}
         field_id = ("win32_edit", int(focus_hwnd))
+        is_ro = False
+        if hasattr(user32, "GetWindowLongW"):
+            try:
+                is_ro = bool(int(user32.GetWindowLongW(wintypes.HWND(focus_hwnd), _GWL_STYLE)) & _ES_READONLY)
+            except Exception:
+                is_ro = False
         send = user32.SendMessageTimeoutW
         result = ctypes.c_size_t()
         start, end = wintypes.DWORD(0), wintypes.DWORD(0)
         if not send(wintypes.HWND(focus_hwnd), _EM_GETSEL, ctypes.byref(start), ctypes.byref(end),
                     _SMTO_ABORTIFHUNG | _SMTO_BLOCK, 30, ctypes.byref(result)):
-            return {"field_id": field_id, "selection_state": ("unreadable", None)}
+            return {"field_id": field_id, "selection_state": ("unreadable", None), "is_read_only": is_ro}
         pw_res = ctypes.c_size_t()
         is_pw = False
         if send(wintypes.HWND(focus_hwnd), _EM_GETPASSWORDCHAR, 0, 0,
                 _SMTO_ABORTIFHUNG | _SMTO_BLOCK, 30, ctypes.byref(pw_res)):
             is_pw = bool(pw_res.value)
         s, e = int(start.value), int(end.value)
-        if s == e:
-            return {"field_id": field_id, "selection_state": ("none", None), "is_password": is_pw}
         lo, hi = min(s, e), max(s, e)
         if is_pw:
-            return {"field_id": field_id, "selection_state": ("selected", None), "is_password": True}
+            if lo == hi:
+                return {"field_id": field_id, "selection_state": ("none", f"caret:{lo}"), "is_password": True, "is_read_only": is_ro}
+            return {"field_id": field_id, "selection_state": ("selected", None), "is_password": True, "is_read_only": is_ro}
         len_res = ctypes.c_size_t()
         if not send(wintypes.HWND(focus_hwnd), _WM_GETTEXTLENGTH, 0, 0,
                     _SMTO_ABORTIFHUNG | _SMTO_BLOCK, 30, ctypes.byref(len_res)):
-            return {"field_id": field_id, "selection_state": ("selected", f"span:{lo}:{hi}"), "is_password": False}
+            return {"field_id": field_id, "selection_state": ("unreadable", None), "is_password": False, "is_read_only": is_ro}
         total = int(len_res.value)
         if total > 65536 or hi > total:
-            return {"field_id": field_id, "selection_state": ("selected", f"span:{lo}:{hi}"), "is_password": False}
-        txt_buf = ctypes.create_unicode_buffer(total + 1)
+            return {"field_id": field_id, "selection_state": ("unreadable", None), "is_password": False, "is_read_only": is_ro}
+        txt_buf = (ctypes.c_uint16 * (total + 1))()
         if not send(wintypes.HWND(focus_hwnd), _WM_GETTEXT, total + 1, ctypes.cast(txt_buf, ctypes.c_void_p),
                     _SMTO_ABORTIFHUNG | _SMTO_BLOCK, 30, ctypes.byref(result)):
-            return {"field_id": field_id, "selection_state": ("selected", f"span:{lo}:{hi}"), "is_password": False}
-        chosen = txt_buf.value[lo:hi]
-        digest = selection_identity(chosen) if chosen.strip() else f"ws:{len(chosen)}"
-        return {"field_id": field_id, "selection_state": ("selected", f"{lo}:{hi}:{digest}"), "is_password": False}
+            return {"field_id": field_id, "selection_state": ("unreadable", None), "is_password": False, "is_read_only": is_ro}
+        units = list(txt_buf)
+        if 0 in units:
+            units = units[:units.index(0)]
+        raw_u16 = b"".join(int(u).to_bytes(2, "little") for u in units)
+        if hi * 2 > len(raw_u16):
+            return {"field_id": field_id, "selection_state": ("unreadable", None), "is_password": False, "is_read_only": is_ro}
+        p_hash = hashlib.sha256(raw_u16[:lo * 2]).hexdigest()[:12]
+        if lo == hi:
+            d_hash = hashlib.sha256(raw_u16).hexdigest()[:12]
+            return {
+                "field_id": field_id,
+                "selection_state": ("none", f"caret:{lo}:{len(raw_u16) // 2}:{p_hash}:{d_hash}"),
+                "is_password": False,
+                "is_read_only": is_ro,
+            }
+        chosen = raw_u16[lo * 2 : hi * 2].decode("utf-16-le", "surrogatepass")
+        sel_id = selection_identity(chosen)
+        out = {
+            "field_id": field_id,
+            "selection_state": ("selected", f"{lo}:{hi}:{p_hash}:{sel_id}"),
+            "is_password": False,
+            "is_read_only": is_ro,
+        }
+        if chosen.strip():
+            out["selection_probe_id"] = sel_id
+        return out
     except Exception:
         return {}
 
@@ -395,8 +586,10 @@ def window_info(include_field=True):
         info.update(probe_field(focus))
     return info
 
-def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=0):
+def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=0, expected_probe=None, status=None):
 
+    if status is not None:
+        status.clear()
     if not target_pid:
         try:
             fg = win32gui.GetForegroundWindow()
@@ -413,6 +606,8 @@ def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=
         win32clipboard.CloseClipboard()
     saved = save_clipboard()
     if saved is None or win32clipboard.GetClipboardSequenceNumber() != before:
+        if status is not None:
+            status["incomplete_snapshot"] = saved is None
         return ""
     kb = keyboard.Controller()
     copy_seq = None
@@ -428,6 +623,18 @@ def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=
             time.sleep(0.02)
             cur = win32clipboard.GetClipboardSequenceNumber()
             if cur != before:
+                first_text = None
+                open_clipboard()
+                try:
+                    owner_pid = _clipboard_owner_pid()
+                    if not target_pid or not owner_pid or owner_pid != target_pid:
+                        competing = True
+                    elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                        first_text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                finally:
+                    win32clipboard.CloseClipboard()
+                if competing:
+                    break
                 time.sleep(0.03)
                 open_clipboard()
                 try:
@@ -437,32 +644,43 @@ def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=
                         competing = True
                     elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
                         text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                        if copy_seq != cur and first_text is not None and text != first_text:
+                            competing = True
                 finally:
                     win32clipboard.CloseClipboard()
                 break
+        if not competing and text and expected_probe and selection_identity(text) != expected_probe:
+            competing = True
     finally:
         now_seq = win32clipboard.GetClipboardSequenceNumber()
+        restored = True
         if not competing and copy_seq is not None and now_seq == copy_seq:
-            if getattr(restore_clipboard, "_supports_expected_seq", False):
-                restore_clipboard(saved, expected_seq=copy_seq, expected_pid=target_pid)
-            else:
-                open_clipboard()
-                try:
-                    owner_pid = _clipboard_owner_pid()
-                    still_ours = (
-                        win32clipboard.GetClipboardSequenceNumber() == copy_seq
-                        and bool(target_pid and owner_pid and owner_pid == target_pid)
-                    )
-                finally:
-                    win32clipboard.CloseClipboard()
-                if still_ours:
-                    restore_clipboard(saved)
+            try:
+                if getattr(restore_clipboard, "_supports_expected_seq", False):
+                    res = restore_clipboard(saved, expected_seq=copy_seq, expected_pid=target_pid)
+                else:
+                    open_clipboard()
+                    try:
+                        owner_pid = _clipboard_owner_pid()
+                        still_ours = (
+                            win32clipboard.GetClipboardSequenceNumber() == copy_seq
+                            and bool(target_pid and owner_pid and owner_pid == target_pid)
+                        )
+                    finally:
+                        win32clipboard.CloseClipboard()
+                    res = restore_clipboard(saved) if still_ours else False
+                restored = bool(res)
+            except Exception:
+                restored = False
+        if status is not None:
+            status["competing"] = competing
+            status["restored"] = restored
 
     return text if (not competing and text.strip()) else ""
 
 def selection_identity(text):
 
-    whole = (text or "").strip()
+    whole = text or ""
     return f"{len(whole)}:{hashlib.sha256(whole.encode('utf-8', 'surrogatepass')).hexdigest()}"
 
 def has_selection(context):
@@ -472,16 +690,27 @@ def has_selection(context):
 def capture_context(open_clipboard, save_clipboard, restore_clipboard):
     info = window_info()
     info["selection"] = ""
-    if info.get("selection_state") == ("none", None):
+    sel_state = info.get("selection_state")
+    if (isinstance(sel_state, tuple) and sel_state[0] == "none") or info.get("is_read_only") is True:
         return info
     if info["app"].lower() not in NO_COPY_APPS:
         try:
-            copied = selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=info.get("pid") or 0)
+            st = {}
+            copied = selected_text(
+                open_clipboard,
+                save_clipboard,
+                restore_clipboard,
+                target_pid=info.get("pid") or 0,
+                expected_probe=info.get("selection_probe_id"),
+                status=st,
+            )
+            if st.get("restored") is False:
+                info["restore_failed"] = True
             chosen = copied[:SELECTION_LIMIT]
             info["selection"] = chosen if chosen.strip() else ""
             if copied.strip():
                 info["selection_id"] = selection_identity(copied)
-                info["selection_cut"] = bool(copied[SELECTION_LIMIT:].strip())
+                info["selection_cut"] = len(copied) > SELECTION_LIMIT
         except Exception:
             pass
     return info

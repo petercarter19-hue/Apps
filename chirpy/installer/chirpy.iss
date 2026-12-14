@@ -666,6 +666,190 @@ begin
   RemoveDir(CacheDir);
 end;
 
+function IsCpythonPyc(Name: String; var ModName: String): Boolean;
+var
+  Dot: Integer;
+begin
+  Result := False;
+  if CompareText(Copy(Name, Length(Name) - 3, 4), '.pyc') <> 0 then
+    Exit;
+  if Pos('.cpython-', Lowercase(Name)) <= 1 then
+    Exit;
+  Dot := Pos('.', Name);
+  if Dot <= 1 then
+    Exit;
+  ModName := Lowercase(Copy(Name, 1, Dot - 1));
+  Result := True;
+end;
+
+function IsOwnedSiteSinglePyc(ModName: String): Boolean;
+begin
+  Result := (ModName = 'bottle') or (ModName = 'six') or (ModName = 'sounddevice') or
+            (ModName = 'typing_extensions') or (ModName = 'sitecustomize') or
+            (Pos('pythoncom', ModName) = 1);
+end;
+
+function IsOwnedSitePkgDir(Name: String): Boolean;
+var
+  L: String;
+begin
+  L := Lowercase(Name);
+  Result := (L = 'certifi') or (L = 'cffi') or (L = 'clr_loader') or (L = 'flatbuffers') or
+            (L = 'numpy') or (L = 'numpy.libs') or (L = 'onnx_asr') or (L = 'onnxruntime') or
+            (L = 'packaging') or (L = 'pil') or (L = 'google') or (L = 'proxy_tools') or
+            (L = 'psutil') or (L = 'pycparser') or (L = 'pynput') or (L = 'pystray') or
+            (L = 'pythonnet') or (L = 'webview') or (L = 'win32') or (L = 'win32com') or
+            (L = 'win32comext') or (L = 'pywin32_system32') or (L = '_sounddevice_data') or
+            (L = 'truststore');
+end;
+
+function IsOwnedStdlibDir(Name: String): Boolean;
+var
+  L: String;
+begin
+  L := Lowercase(Name);
+  Result := (L = 'asyncio') or (L = 'collections') or (L = 'concurrent') or (L = 'ctypes') or
+            (L = 'curses') or (L = 'dbm') or (L = 'email') or (L = 'encodings') or
+            (L = 'ensurepip') or (L = 'html') or (L = 'http') or (L = 'idlelib') or
+            (L = 'importlib') or (L = 'json') or (L = 'logging') or (L = 'multiprocessing') or
+            (L = 'pathlib') or (L = 'pydoc_data') or (L = 're') or (L = 'sqlite3') or
+            (L = 'sysconfig') or (L = 'tkinter') or (L = 'tomllib') or (L = 'turtledemo') or
+            (L = 'unittest') or (L = 'urllib') or (L = 'venv') or (L = 'wsgiref') or
+            (L = 'xml') or (L = 'xmlrpc') or (L = 'zipfile') or (L = 'zoneinfo') or
+            (L = '_pyrepl') or (L = '__phello__');
+end;
+
+procedure CleanPycacheFilesInDir(CacheDir, ParentDir: String; SiteSingleOnly: Boolean; var Failed: TArrayOfString);
+var
+  Found: TFindRec;
+  ModName: String;
+  KeepUserPy: Boolean;
+begin
+  if not DirExists(CacheDir) then
+    Exit;
+  if not IsNotReparsePoint(CacheDir) then
+  begin
+    Log('Skipped redirect ' + CacheDir);
+    AddFailure(Failed, CacheDir);
+    Exit;
+  end;
+  if FindFirst(CacheDir + '\*', Found) then
+  try
+    repeat
+      if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and ((Found.Attributes and $0400) = 0) then
+        if IsCpythonPyc(Found.Name, ModName) then
+        begin
+          KeepUserPy := FileExists(ParentDir + '\' + ModName + '.py') or FileExists(ParentDir + '\' + ModName + '.pyw');
+          if not KeepUserPy then
+            if (not SiteSingleOnly) or IsOwnedSiteSinglePyc(ModName) then
+              TryDeleteOwnedFile(CacheDir, Found.Name, Failed);
+        end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  RemoveDir(CacheDir);
+end;
+
+procedure CleanOwnedPyTreeRecursive(SubDir: String; Depth: Integer; var Failed: TArrayOfString);
+var
+  Found: TFindRec;
+  Child: String;
+begin
+  if (Depth > 16) or (not DirExists(SubDir)) then
+    Exit;
+  if not IsNotReparsePoint(SubDir) then
+  begin
+    Log('Skipped redirect ' + SubDir);
+    AddFailure(Failed, SubDir);
+    Exit;
+  end;
+  if FindFirst(SubDir + '\*', Found) then
+  try
+    repeat
+      if (Found.Name <> '.') and (Found.Name <> '..') and ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+      begin
+        Child := SubDir + '\' + Found.Name;
+        if (Found.Attributes and $0400) <> 0 then
+        begin
+          Log('Skipped redirect ' + Child);
+          AddFailure(Failed, Child);
+        end
+        else if CompareText(Found.Name, '__pycache__') = 0 then
+          CleanPycacheFilesInDir(Child, SubDir, False, Failed)
+        else
+        begin
+          CleanOwnedPyTreeRecursive(Child, Depth + 1, Failed);
+          RemoveDir(Child);
+        end;
+      end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+procedure CleanOwnedRuntimePycache(Dir: String; var Failed: TArrayOfString);
+var
+  PythonDir, LibDir, SiteDir, Child: String;
+  Found, SiteFound: TFindRec;
+begin
+  PythonDir := Dir + '\python';
+  if not DirExists(PythonDir) then
+    Exit;
+  if not IsNotReparsePoint(PythonDir) then
+  begin
+    Log('Skipped redirect ' + PythonDir);
+    AddFailure(Failed, 'python');
+    Exit;
+  end;
+  LibDir := PythonDir + '\Lib';
+  if DirExists(LibDir) and IsNotReparsePoint(LibDir) then
+  begin
+    CleanPycacheFilesInDir(LibDir + '\__pycache__', LibDir, False, Failed);
+    if FindFirst(LibDir + '\*', Found) then
+    try
+      repeat
+        if (Found.Name <> '.') and (Found.Name <> '..') and ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+        begin
+          Child := LibDir + '\' + Found.Name;
+          if (Found.Attributes and $0400) = 0 then
+          begin
+            if CompareText(Found.Name, 'site-packages') = 0 then
+            begin
+              SiteDir := Child;
+              CleanPycacheFilesInDir(SiteDir + '\__pycache__', SiteDir, True, Failed);
+              if FindFirst(SiteDir + '\*', SiteFound) then
+              try
+                repeat
+                  if (SiteFound.Name <> '.') and (SiteFound.Name <> '..') and ((SiteFound.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+                    if ((SiteFound.Attributes and $0400) = 0) and IsOwnedSitePkgDir(SiteFound.Name) then
+                    begin
+                      CleanOwnedPyTreeRecursive(SiteDir + '\' + SiteFound.Name, 1, Failed);
+                      RemoveDir(SiteDir + '\' + SiteFound.Name);
+                    end;
+                until not FindNext(SiteFound);
+              finally
+                FindClose(SiteFound);
+              end;
+              RemoveDir(SiteDir);
+            end
+            else if IsOwnedStdlibDir(Found.Name) then
+            begin
+              CleanOwnedPyTreeRecursive(Child, 1, Failed);
+              RemoveDir(Child);
+            end;
+          end;
+        end;
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+    RemoveDir(LibDir);
+  end;
+  RemoveDir(PythonDir);
+end;
+
 procedure DeleteGenerated(Dir: String; var Failed: TArrayOfString);
 var
   Found: TFindRec;
@@ -700,14 +884,12 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     SetArrayLength(UninstallPreFailures, 0);
-    // stop the copy that is running from this folder (only that one), and take away its sign-in entry
-    // (what Stop Chirpy.cmd does, without a command shell: the folder is handed over in an environment variable)
+    // stop only Chirpy instances running from this folder cleanly first, then verify identity & outcome before any fallback
     ChirpySetEnv('CHIRPY_FOLDER', Dir);
     if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -Command "$here = $env:CHIRPY_FOLDER.TrimEnd(''\''); Get-CimInstance Win32_Process | Where-Object { $_.Name -in ''python.exe'',''pythonw.exe'' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($here + ''\python\'', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"',
-      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+      '-NoProfile -Command "$here = [IO.Path]::GetFullPath($env:CHIRPY_FOLDER.TrimEnd(''\'')); function Get-Chirpy { @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in ''python.exe'',''pythonw.exe'' -and $_.ExecutablePath -and $_.CommandLine -and $_.ExecutablePath.StartsWith($here + ''\python\'', [StringComparison]::OrdinalIgnoreCase) -and ($_.CommandLine -match ''(?i)(?:^|[\s""\\/])(voicetool\.py|light_start\.py)(?:$|[\s""])'') }) }; $matched = @(Get-Chirpy); if (-not $matched.Count) { exit 0 }; $sha = [Security.Cryptography.SHA256]::Create(); try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($here.ToLowerInvariant()))) -replace ''-'', '''').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }; $ev = $null; try { if ([Threading.EventWaitHandle]::TryOpenExisting((''Local\Chirpy-Stop-'' + $hex), [ref]$ev)) { try { [void]$ev.Set() } finally { $ev.Dispose() } } } catch {}; foreach ($p in $matched) { try { $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue; if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() } } catch {} }; for ($i = 0; $i -lt 30; $i++) { $cur = @(Get-Chirpy); $alive = @($matched | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } }); if (-not $alive.Count) { exit 0 }; Start-Sleep -Milliseconds 150 }; foreach ($m in $matched) { $c = @(Get-Chirpy) | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine } | Select-Object -First 1; if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue } }; Start-Sleep -Milliseconds 300; $rem = @(Get-Chirpy); $stuck = @($matched | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } }); if ($stuck.Count) { exit 1 }"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
       AddFailure(UninstallPreFailures, 'running Chirpy process');
-    Sleep(1000);
     if RegQueryStringValue(HKCU, RunKey, 'Chirpy', Value) then
       if Pos(Lowercase(Dir + '\'), Lowercase(Value)) > 0 then
         if not RegDeleteValue(HKCU, RunKey, 'Chirpy') then
@@ -728,6 +910,9 @@ begin
     else
     begin
       CleanOwnedPycache(Dir, Failed);
+      CleanOwnedRuntimePycache(Dir, Failed);
+      RemoveDir(Dir + '\ui');
+      RemoveDir(Dir + '\models');
       TryDeleteOwnedFile(Dir, 'voicetool.log', Failed);
       TryDeleteOwnedFile(Dir, 'voicetool.log.1', Failed);
       TryDeleteOwnedFile(Dir, 'voicetool.log.2', Failed);

@@ -6,6 +6,7 @@ try:
 except Exception:
     light_start = None
 import ctypes
+import hashlib
 import json
 import os
 import logging
@@ -205,7 +206,6 @@ def _open_clipboard():
 
 def save_clipboard():
     saved = []
-    saw_primary_non_text = False
     _open_clipboard()
     try:
         fmt = win32clipboard.EnumClipboardFormats(0)
@@ -215,17 +215,13 @@ def save_clipboard():
             try:
                 data = win32clipboard.GetClipboardData(fmt)
             except Exception:
-                saw_primary_non_text = True
-                fmt = win32clipboard.EnumClipboardFormats(fmt)
-                continue
+                return None
             if not isinstance(data, (bytes, str)):
                 return None
             saved.append((fmt, data))
             fmt = win32clipboard.EnumClipboardFormats(fmt)
     finally:
         win32clipboard.CloseClipboard()
-    if saw_primary_non_text and not any(fmt == win32con.CF_UNICODETEXT for fmt, _ in saved):
-        return None
     return saved
 
 def restore_clipboard(saved, expected_seq=None, expected_pid=0):
@@ -252,9 +248,18 @@ def restore_clipboard(saved, expected_seq=None, expected_pid=0):
 restore_clipboard._supports_expected_seq = True
 
 def set_clipboard_text(text):
-    _open_clipboard()
+    try:
+        backup = save_clipboard()
+    except Exception:
+        return False
+    try:
+        _open_clipboard()
+    except Exception:
+        return False
+    emptied = False
     try:
         win32clipboard.EmptyClipboard()
+        emptied = True
         win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
 
         for fmt in (_cf_exclude, _cf_no_history):
@@ -262,8 +267,22 @@ def set_clipboard_text(text):
                 win32clipboard.SetClipboardData(fmt, b"\x00\x00\x00\x00")
             except Exception as e:
                 log.warning("clipboard history opt-out skipped: %s", e)
+        return True
+    except Exception as e:
+        log.warning("could not copy text to clipboard: %s", e)
+        if emptied and backup is not None:
+            try:
+                win32clipboard.EmptyClipboard()
+                for fmt, data in backup:
+                    win32clipboard.SetClipboardData(fmt, data)
+            except Exception as restore_err:
+                log.warning("could not restore clipboard after failed Copy: %s", restore_err)
+        return False
     finally:
-        win32clipboard.CloseClipboard()
+        try:
+            win32clipboard.CloseClipboard()
+        except Exception:
+            pass
 
 class _KEYBDINPUT(ctypes.Structure):
     _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
@@ -316,15 +335,17 @@ def _send_unicode_text(text, should_continue=None):
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     user32 = ctypes.windll.user32
     mid_check = getattr(should_continue, "_after_start", should_continue)
-    chunk_size = max(1, int(_UNICODE_CHUNK_SIZE))
+    accepts_so_far = bool(getattr(mid_check, "_accepts_so_far", False))
     emitted = 0
     with _SEND_INPUT_LOCK:
         if should_continue is not None and not should_continue():
             return False
         pos = 0
         while pos < len(normalized):
-            if emitted > 0 and (emitted % chunk_size == 0) and mid_check is not None and not mid_check():
-                return "paste_partial"
+            if emitted > 0 and mid_check is not None:
+                ok_mid = mid_check(normalized[:pos]) if accepts_so_far else mid_check()
+                if not ok_mid:
+                    return "paste_partial"
             events = _char_unicode_events(normalized[pos])
             pos += 1
             arr = (_INPUT * len(events))(*events)
@@ -343,22 +364,33 @@ def clear_pending_restore_state():
         paste.__dict__.setdefault("_pending_restores", set()).clear()
         paste.__dict__.setdefault("_pending_events", {}).clear()
         paste.__dict__.setdefault("_failed_restores", {}).clear()
+        paste.__dict__.setdefault("_active_pastes", {}).clear()
 
 
 def wait_pending_restores(timeout=2.5, consume_failures=False):
     lock = paste.__dict__.setdefault("_pending_lock", threading.Lock())
     events_map = paste.__dict__.setdefault("_pending_events", {})
     failed_map = paste.__dict__.setdefault("_failed_restores", {})
-    with lock:
-        events = list(events_map.values())
+    active_map = paste.__dict__.setdefault("_active_pastes", {})
     deadline = time.monotonic() + max(0.0, float(timeout))
-    for ev in events:
-        rem = deadline - time.monotonic()
-        if rem <= 0:
+    while True:
+        with lock:
+            events = list(active_map.values()) + list(events_map.values())
+        if not events:
             break
-        ev.wait(rem)
+        progressed = False
+        for ev in events:
+            if ev.is_set():
+                continue
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            ev.wait(rem)
+            progressed = True
+        if not progressed or time.monotonic() >= deadline:
+            break
     with lock:
-        remaining = list(events_map.keys())
+        remaining = list(events_map.keys()) + list(active_map.keys())
         failed = dict(failed_map)
         if consume_failures and not remaining:
             failed_map.clear()
@@ -373,9 +405,11 @@ def paste(text, should_continue=None, on_restore_failed=None):
     pending_lock = paste.__dict__.setdefault("_pending_lock", threading.Lock())
     pending_events = paste.__dict__.setdefault("_pending_events", {})
     failed_restores = paste.__dict__.setdefault("_failed_restores", {})
+    active_pastes = paste.__dict__.setdefault("_active_pastes", {})
     saved = []
     ours = None
     partial_ours = None
+    ownership_unverified = False
 
     def owns_open_clipboard():
         try:
@@ -387,6 +421,14 @@ def paste(text, should_continue=None, on_restore_failed=None):
         if isinstance(raw, (bytes, bytearray)):
             return bytes(raw[:len(owner_token)]) == owner_token
         return raw == owner_token
+
+    def try_mark_owner():
+        try:
+            win32clipboard.SetClipboardData(_cf_paste_owner, owner_token)
+            return True
+        except Exception as e:
+            log.warning("clipboard ownership marker write failed: %s", e)
+            return False
 
     def restore_open():
         win32clipboard.EmptyClipboard()
@@ -400,7 +442,9 @@ def paste(text, should_continue=None, on_restore_failed=None):
         return not failed_formats
 
     def restore_once_status():
-        nonlocal ours, partial_ours
+        nonlocal ours, partial_ours, ownership_unverified
+        if ownership_unverified:
+            return False, "locked"
         try:
             _open_clipboard()
         except Exception:
@@ -408,13 +452,12 @@ def paste(text, should_continue=None, on_restore_failed=None):
         pre_seq = None
         changed = False
         ok = False
+        partial_marked = False
         reason = "locked"
         try:
             cur_seq = win32clipboard.GetClipboardSequenceNumber()
-            if partial_ours is None:
-                still_ours = owns_open_clipboard() and cur_seq == ours
-            else:
-                still_ours = (cur_seq == partial_ours)
+            expected_seq = ours if partial_ours is None else partial_ours
+            still_ours = expected_seq is not None and owns_open_clipboard() and cur_seq == expected_seq
             if not still_ours:
                 with pending_lock:
                     failed_restores.pop(owner_token, None)
@@ -422,9 +465,17 @@ def paste(text, should_continue=None, on_restore_failed=None):
             pre_seq = cur_seq
             changed = True
             ok = restore_open()
+            if not ok:
+                partial_marked = try_mark_owner()
+                if not partial_marked:
+                    ownership_unverified = True
             reason = None if ok else "format_error"
             return ok, reason
         except Exception:
+            if changed:
+                partial_marked = try_mark_owner()
+                if not partial_marked:
+                    ownership_unverified = True
             return False, "format_error" if changed else "locked"
         finally:
             try:
@@ -434,10 +485,27 @@ def paste(text, should_continue=None, on_restore_failed=None):
             if changed:
                 post_seq = win32clipboard.GetClipboardSequenceNumber()
                 ours = post_seq
-                if not ok and pre_seq is not None and post_seq != pre_seq:
-                    partial_ours = post_seq
+                if not ok:
+                    if partial_marked and pre_seq is not None and post_seq != pre_seq:
+                        partial_ours = post_seq
+                    else:
+                        partial_ours = None
+                        ownership_unverified = True
+
+    def notify_restore_failure(reason):
+        if on_restore_failed is not None:
+            try:
+                on_restore_failed(reason)
+            except Exception:
+                log.exception("clipboard restore failure notification failed")
 
     def schedule_retry(reason_default="locked"):
+        if ownership_unverified:
+            with pending_lock:
+                failed_restores[owner_token] = reason_default
+            log.warning("clipboard restoration aborted: ownership could not be verified after rollback error")
+            notify_restore_failure(reason_default)
+            return
         ev = threading.Event()
         with pending_lock:
             pending.add(owner_token)
@@ -449,6 +517,8 @@ def paste(text, should_continue=None, on_restore_failed=None):
             try:
                 for delay in RESTORE_RETRY_DELAYS:
                     time.sleep(delay)
+                    if ownership_unverified:
+                        break
                     res, reason = restore_once_status()
                     if res:
                         restored = True
@@ -458,11 +528,7 @@ def paste(text, should_continue=None, on_restore_failed=None):
                 with pending_lock:
                     failed_restores[owner_token] = last_reason
                 log.warning("clipboard restoration stayed blocked or incomplete after retries (%s)", last_reason)
-                if on_restore_failed is not None:
-                    try:
-                        on_restore_failed(last_reason)
-                    except Exception:
-                        log.exception("clipboard restore failure notification failed")
+                notify_restore_failure(last_reason)
             finally:
                 if not restored:
                     with pending_lock:
@@ -475,124 +541,147 @@ def paste(text, should_continue=None, on_restore_failed=None):
 
         threading.Thread(target=retry_restore, name="chirpy-clipboard-restore", daemon=True).start()
 
+    active_ev = threading.Event()
+    with pending_lock:
+        active_pastes[owner_token] = active_ev
     try:
-        _open_clipboard()
-    except Exception:
-        return _send_unicode_text(text, should_continue=should_continue)
-    installed = False
-    needs_restore = False
-    restore_reason = "locked"
-    use_unicode_fallback = False
-    try:
-        with pending_lock:
-            cur_owner = (win32clipboard.GetClipboardData(_cf_paste_owner)
-                         if win32clipboard.IsClipboardFormatAvailable(_cf_paste_owner) else None)
-            if isinstance(cur_owner, (bytes, bytearray)) and len(cur_owner) >= len(owner_token):
-                cur_owner = bytes(cur_owner[:len(owner_token)])
-            busy = cur_owner is not None and (cur_owner in pending or cur_owner in failed_restores)
-        if busy:
-            use_unicode_fallback = True
-        else:
-            fmt = win32clipboard.EnumClipboardFormats(0)
-            while fmt:
-                if fmt in _NON_TEXT_CLIPBOARD_FORMATS:
-                    use_unicode_fallback = True
-                    break
-                try:
-                    data = win32clipboard.GetClipboardData(fmt)
-                except Exception:
-                    use_unicode_fallback = True
-                    break
-                if not isinstance(data, (bytes, str)):
-                    use_unicode_fallback = True
-                    break
-                saved.append((fmt, data))
-                fmt = win32clipboard.EnumClipboardFormats(fmt)
-            if not use_unicode_fallback:
-                setup_seq = win32clipboard.GetClipboardSequenceNumber()
-                win32clipboard.EmptyClipboard()
-                try:
-                    win32clipboard.SetClipboardData(_cf_paste_owner, owner_token)
-                    win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
-                    for fmt in (_cf_exclude, _cf_no_history):
-                        try:
-                            win32clipboard.SetClipboardData(fmt, b"\x00\x00\x00\x00")
-                        except Exception as e:
-                            log.warning("clipboard history opt-out skipped: %s", e)
-                    installed = True
-                except Exception:
-                    try:
-                        needs_restore = not restore_open()
-                        if needs_restore:
-                            restore_reason = "format_error"
-                            post = win32clipboard.GetClipboardSequenceNumber()
-                            if post != setup_seq:
-                                partial_ours = post
-                    except Exception:
-                        needs_restore = True
-                        restore_reason = "locked"
-    finally:
         try:
-            win32clipboard.CloseClipboard()
+            _open_clipboard()
         except Exception:
-            pass
-        if installed:
-            ours = win32clipboard.GetClipboardSequenceNumber()
-        elif partial_ours is not None:
-            partial_ours = win32clipboard.GetClipboardSequenceNumber()
-    if use_unicode_fallback:
-        return _send_unicode_text(text, should_continue=should_continue)
-    if not installed:
-        if needs_restore:
-            schedule_retry(restore_reason)
-        return "clipboard_unchanged"
-
-    sent = False
-    attempted = False
-    aborted_competing = False
-    try:
-        with _SEND_INPUT_LOCK:
-            if should_continue is not None and not should_continue():
-                pass
+            return _send_unicode_text(text, should_continue=should_continue)
+        installed = False
+        needs_restore = False
+        restore_reason = "locked"
+        use_unicode_fallback = False
+        rollback_marked = False
+        try:
+            with pending_lock:
+                cur_owner = (win32clipboard.GetClipboardData(_cf_paste_owner)
+                             if win32clipboard.IsClipboardFormatAvailable(_cf_paste_owner) else None)
+                if isinstance(cur_owner, (bytes, bytearray)) and len(cur_owner) >= len(owner_token):
+                    cur_owner = bytes(cur_owner[:len(owner_token)])
+                busy = cur_owner is not None and (cur_owner in pending or cur_owner in failed_restores or cur_owner in active_pastes)
+            if busy:
+                use_unicode_fallback = True
             else:
-                try:
-                    _open_clipboard()
-                except Exception:
-                    still_ours = False
+                fmt = win32clipboard.EnumClipboardFormats(0)
+                while fmt:
+                    if fmt in _NON_TEXT_CLIPBOARD_FORMATS:
+                        use_unicode_fallback = True
+                        break
+                    try:
+                        data = win32clipboard.GetClipboardData(fmt)
+                    except Exception:
+                        use_unicode_fallback = True
+                        break
+                    if not isinstance(data, (bytes, str)):
+                        use_unicode_fallback = True
+                        break
+                    saved.append((fmt, data))
+                    fmt = win32clipboard.EnumClipboardFormats(fmt)
+                if not use_unicode_fallback:
+                    setup_seq = win32clipboard.GetClipboardSequenceNumber()
+                    win32clipboard.EmptyClipboard()
+                    try:
+                        win32clipboard.SetClipboardData(_cf_paste_owner, owner_token)
+                        win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
+                        for fmt in (_cf_exclude, _cf_no_history):
+                            try:
+                                win32clipboard.SetClipboardData(fmt, b"\x00\x00\x00\x00")
+                            except Exception as e:
+                                log.warning("clipboard history opt-out skipped: %s", e)
+                        installed = True
+                    except Exception:
+                        try:
+                            needs_restore = not restore_open()
+                            if needs_restore:
+                                restore_reason = "format_error"
+                                rollback_marked = try_mark_owner()
+                                if not rollback_marked:
+                                    ownership_unverified = True
+                                post = win32clipboard.GetClipboardSequenceNumber()
+                                if rollback_marked and post != setup_seq:
+                                    partial_ours = post
+                        except Exception:
+                            needs_restore = True
+                            restore_reason = "locked"
+                            rollback_marked = try_mark_owner()
+                            if not rollback_marked:
+                                ownership_unverified = True
+        finally:
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
+            if installed:
+                ours = win32clipboard.GetClipboardSequenceNumber()
+            elif needs_restore:
+                if rollback_marked and partial_ours is not None:
+                    partial_ours = win32clipboard.GetClipboardSequenceNumber()
+                else:
+                    partial_ours = None
+                    ownership_unverified = True
+        if use_unicode_fallback:
+            return _send_unicode_text(text, should_continue=should_continue)
+        if not installed:
+            if needs_restore:
+                schedule_retry(restore_reason)
+            return "clipboard_unchanged"
+
+        sent = False
+        attempted = False
+        aborted_competing = False
+        try:
+            with _SEND_INPUT_LOCK:
+                if should_continue is not None and not should_continue():
+                    pass
                 else:
                     try:
-                        still_ours = owns_open_clipboard() and win32clipboard.GetClipboardSequenceNumber() == ours
-                    finally:
-                        win32clipboard.CloseClipboard()
-                if not still_ours:
-                    log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
-                    aborted_competing = True
-                else:
-                    kb = keyboard.Controller()
-                    with kb.pressed(keyboard.Key.ctrl):
-                        if win32clipboard.GetClipboardSequenceNumber() != ours:
-                            log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
-                            aborted_competing = True
-                        else:
-                            attempted = True
-                            kb.tap("v")
-                            sent = True
-        if sent:
-            time.sleep(1.0)
-    except Exception:
-        log.exception("paste input failed")
+                        _open_clipboard()
+                    except Exception:
+                        still_ours = False
+                    else:
+                        try:
+                            still_ours = owns_open_clipboard() and win32clipboard.GetClipboardSequenceNumber() == ours
+                        finally:
+                            win32clipboard.CloseClipboard()
+                    if not still_ours:
+                        log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
+                        aborted_competing = True
+                    elif should_continue is not None and not should_continue():
+                        pass
+                    else:
+                        kb = keyboard.Controller()
+                        with kb.pressed(keyboard.Key.ctrl):
+                            if win32clipboard.GetClipboardSequenceNumber() != ours:
+                                log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
+                                aborted_competing = True
+                            elif should_continue is not None and not should_continue():
+                                pass
+                            else:
+                                attempted = True
+                                kb.tap("v")
+                                sent = True
+            if sent:
+                time.sleep(1.0)
+        except Exception:
+            log.exception("paste input failed")
+        finally:
+            restored_now, restore_reason = restore_once_status()
+            needs_restore = not restored_now
+        if needs_restore:
+            schedule_retry(restore_reason or "locked")
+            if sent:
+                return "restore_pending"
+        if aborted_competing:
+            return "clipboard_unchanged"
+        if attempted and not sent:
+            return "paste_unconfirmed"
+        return sent
     finally:
-        restored_now, restore_reason = restore_once_status()
-        needs_restore = not restored_now
-    if needs_restore:
-        schedule_retry(restore_reason or "locked")
-        if sent:
-            return "restore_pending"
-    if aborted_competing:
-        return "clipboard_unchanged"
-    if attempted and not sent:
-        return "paste_unconfirmed"
-    return sent
+        with pending_lock:
+            active_pastes.pop(owner_token, None)
+        active_ev.set()
 
 paste._supports_should_continue = True
 paste._supports_on_restore_failed = True
@@ -780,6 +869,27 @@ class TeachWindow:
             pass
         threading.Thread(target=bring_to_front, args=(self.target,), daemon=True).start()
 
+def _run_card_action(close_fn, action):
+    """Run a ResultCard button callback and keep the card open if Copy/action returns False or fails."""
+    try:
+        res = action()
+    except Exception:
+        log.exception("result card button action failed")
+        return False
+    if res is not False:
+        close_fn()
+    return res
+
+
+def _card_button_action_keeps_open_on_false():
+    closed = []
+    res_fail = _run_card_action(lambda: closed.append("closed"), lambda: False)
+    if res_fail is not False or closed:
+        return False
+    res_ok = _run_card_action(lambda: closed.append("closed"), lambda: True)
+    return res_ok is True and closed == ["closed"]
+
+
 class ResultCard:
 
     BG = "#1f1f23"
@@ -809,9 +919,12 @@ class ResultCard:
         row = tk.Frame(frame, bg=self.BG)
         row.pack(fill="x")
         if buttons:
-            actions = [(label, lambda a=action: (self.close(), a())) for label, action in reversed(buttons)]
+            actions = [
+                (label, (lambda a=action: (self.close(), a())) if label == "Close" else (lambda a=action: _run_card_action(self.close, a)))
+                for label, action in reversed(buttons)
+            ]
         else:
-            actions = [("Close", self.close), ("Copy", lambda: set_clipboard_text(body))]
+            actions = [("Close", self.close), ("Copy", lambda: _run_card_action(self.close, lambda: set_clipboard_text(body)))]
         for label, action in actions:
             tk.Button(row, text=label, command=action, relief="flat", bg="#33333a", fg="#f2f2f2", padx=s(10),
                       activebackground="#44444c", activeforeground="#ffffff", font=("Segoe UI", 9)).pack(side="right", padx=(s(6), 0))
@@ -1031,6 +1144,8 @@ class VoiceTool:
         self._last_tick = None
         self._stuck_logged = False
         self._quitting = False
+        self._last_restore_failed = None
+        self._last_restore_pending = False
         self._hook_restarted_at = float("-inf")
 
     def _filter(self, msg, data):
@@ -1301,11 +1416,11 @@ class VoiceTool:
     def _quit(self):
         log.info("quit from the menu")
         self._quitting = True
-        for _ in range(75):
+        for _ in range(200):
             if not self._pasting:
                 break
             time.sleep(0.02)
-        if not wait_pending_restores(timeout=2.5, consume_failures=True):
+        if not wait_pending_restores(timeout=4.0, consume_failures=True):
             log.warning("clipboard restoration failed or was still pending when Chirpy quit")
             if not getattr(self, "_quit_restore_warned", False):
                 self._quit_restore_warned = True
@@ -1539,11 +1654,11 @@ class VoiceTool:
         self._quitting = True
         if self.active is not None:
             self._drop(self.active)
-        for _ in range(75):
+        for _ in range(200):
             if not self._pasting:
                 break
             time.sleep(0.02)
-        restored = wait_pending_restores(timeout=2.5, consume_failures=True)
+        restored = wait_pending_restores(timeout=4.0, consume_failures=True)
         msg = DAILY_STARTED_TEXT if restored else (
             DAILY_STARTED_TEXT + " Chirpy could not put your earlier clipboard back before closing."
         )
@@ -1705,16 +1820,22 @@ class VoiceTool:
                 self._capture(t)
                 raw_ctx = dict(t.context or {})
                 after_capture = self._front_window() or {}
+                probe_id = initial.get("selection_probe_id") or raw_ctx.get("selection_probe_id")
+                captured_id = raw_ctx.get("selection_id")
                 if (raw_ctx.get("hwnd") != target
                         or after_capture.get("hwnd") != target
-                        or self._window_problem(initial, raw_ctx) is not None
-                        or self._window_problem(initial, after_capture) is not None
-                        or self._field_problem(initial, raw_ctx) is not None
-                        or self._field_problem(initial, after_capture) is not None):
+                        or raw_ctx.get("restore_failed")
+                        or self._destination_problem(initial, raw_ctx) is not None
+                        or self._destination_problem(initial, after_capture) is not None
+                        or (probe_id and captured_id and probe_id != captured_id)):
                     context = {}
+                    if raw_ctx.get("restore_failed") and not self._quitting:
+                        self._card("Clipboard wasn't restored",
+                                   "Windows couldn't put your earlier clipboard back.",
+                                   seconds=60, buttons=[("Close", lambda: None)])
                 else:
                     context = raw_ctx
-                    for key in ("field_id", "selection_state", "is_password", "is_read_only"):
+                    for key in ("field_id", "selection_state", "is_password", "is_read_only", "selection_probe_id"):
                         if key not in context and key in now:
                             context[key] = now[key]
         selection = context.get("selection", "")
@@ -1752,7 +1873,8 @@ class VoiceTool:
         elif want_replace:
             bring_to_front(target)
             blocked = ("Not replaced: selection wasn't verified",
-                       "Chirpy saved your fix without replacing text because it couldn't verify the selection.")
+                       "Chirpy saved your fix without replacing text because it couldn't verify the selection.",
+                       "Chirpy didn't replace the text because it couldn't verify the selection.")
         self._remember(heard, meant, "typed fix", recovery=(blocked, recovery_text) if blocked and recovery_text else None)
 
     def _remember(self, heard, meant, source, recovery=None):
@@ -1791,7 +1913,8 @@ class VoiceTool:
         if recovery is not None:
             blocked, copy_text = recovery
             title = card_title if card_title == "Couldn't save" else blocked[0]
-            parts = [blocked[1]]
+            lead = blocked[2] if (card_title == "Couldn't save" and len(blocked) >= 3) else blocked[1]
+            parts = [lead]
             if card_body:
                 parts.append(card_body)
             parts.append("Copy the corrected text here.")
@@ -1894,7 +2017,7 @@ class VoiceTool:
             return "changed"
         if now.get("is_password") is True and context.get("is_password") is not True:
             return "changed"
-        if now.get("is_read_only") is True and context.get("is_read_only") is not True:
+        if now.get("is_read_only") is True or context.get("is_read_only") is True:
             return "changed"
         return None
 
@@ -2030,7 +2153,29 @@ class VoiceTool:
                 return False
             return True
 
-        def _can_continue_typing():
+        def _parse_caret(sel_state):
+            if not isinstance(sel_state, tuple) or len(sel_state) != 2:
+                return None
+            kind, token = sel_state
+            if not isinstance(token, str):
+                return None
+            if kind == "none" and token.startswith("caret:"):
+                parts = token.split(":")
+                if len(parts) >= 2 and parts[1].isdigit():
+                    return ("strict", int(parts[1]))
+            if kind == "selected" and ":" in token:
+                parts = token.split(":")
+                if parts[0].isdigit():
+                    return ("selected_start", int(parts[0]))
+            if kind == "none" and ":" in token:
+                parts = token.split(":")
+                if parts[0].isdigit():
+                    return ("legacy", int(parts[0]))
+            return None
+
+        base_caret = _parse_caret(baseline.get("selection_state")) if baseline else None
+
+        def _can_continue_typing(so_far=""):
             if self._quitting or self._triggers_or_modifiers_held():
                 return False
             now = self._front_window() or {}
@@ -2040,9 +2185,6 @@ class VoiceTool:
             if baseline:
                 if "title" not in baseline or "title" not in now:
                     return False
-                base_t, now_t = baseline["title"], now["title"]
-                if base_t != now_t and now_t != "*" + base_t:
-                    return False
                 before, after = baseline.get("focus") or 0, now.get("focus") or 0
                 if before and after and before != after:
                     return False
@@ -2050,21 +2192,65 @@ class VoiceTool:
                     return False
                 if self._field_problem(baseline, now) is not None:
                     return False
+                # Only require exact window title when no distinct field_id was verified
+                if not baseline.get("field_id"):
+                    base_t, now_t = baseline["title"], now["title"]
+                    if base_t != now_t and now_t != "*" + base_t:
+                        return False
                 sel_after = now.get("selection_state")
-                if sel_after is None or sel_after == ("unreadable", None):
+                if not isinstance(sel_after, tuple) or sel_after == ("unreadable", None) or sel_after[0] != "none":
                     return False
+                if so_far and base_caret is not None:
+                    now_caret = _parse_caret(sel_after)
+                    if base_caret[0] == "strict" and now_caret is None:
+                        return False
+                    if now_caret is not None:
+                        u16_lf = len(so_far.encode("utf-16-le", "surrogatepass")) // 2
+                        u16_crlf = len(so_far.replace("\n", "\r\n").encode("utf-16-le", "surrogatepass")) // 2
+                        allowed = {base_caret[1] + u16_lf, base_caret[1] + u16_crlf, base_caret[1] + len(so_far)}
+                        if base_caret[0] == "legacy" and sel_after == baseline.get("selection_state"):
+                            pass
+                        elif now_caret[1] not in allowed:
+                            return False
             return True
 
+        _can_continue_typing._accepts_so_far = True
         _can_paste._after_start = _can_continue_typing
+
+        delivery_state = {
+            "done": False,
+            "typed": False,
+            "recovery_shown": False,
+            "restore_failed": None,
+            "card_title": None,
+            "card_body": None,
+        }
 
         def _on_restore_failed(reason):
             self._last_restore_failed = reason
-            if not self._quitting:
+            delivery_state["restore_failed"] = reason
+            if self._quitting:
+                return
+            if not delivery_state["done"]:
+                return
+            if delivery_state["typed"]:
+                if getattr(self, "_current_history_unsaved", False):
+                    self._card("Clipboard wasn't restored",
+                               "Chirpy typed your words, but couldn't save them to History and Windows couldn't put your earlier clipboard back. You can copy them here.",
+                               seconds=60, buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)])
+                else:
+                    self._card("Clipboard wasn't restored",
+                               "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
+                               seconds=60, buttons=[("Close", lambda: None)])
+            else:
+                body_now = delivery_state["card_body"] or f"Your {what} couldn't be typed cleanly in place right now."
                 self._card("Clipboard wasn't restored",
-                           "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
-                           seconds=60, buttons=[("Close", lambda: None)])
+                           f"{body_now} Windows couldn't put your earlier clipboard back. {kept}",
+                           seconds=60, buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)])
 
         self._pasting = True
+        self._last_restore_failed = None
+        self._last_restore_pending = False
         ok = False
         try:
             if getattr(paste, "_supports_on_restore_failed", False):
@@ -2080,32 +2266,35 @@ class VoiceTool:
             ok = False
         finally:
             self._pasting = False
+        delivery_state["done"] = True
         if ok is True or ok == "restore_pending":
+            delivery_state["typed"] = True
             self._last_restore_pending = (ok == "restore_pending")
+            if delivery_state["restore_failed"] and not self._quitting:
+                self._card("Clipboard wasn't restored",
+                           "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
+                           seconds=60, buttons=[("Close", lambda: None)])
             return True, None
         if ok == "paste_partial":
             title = "Cleaned text ready"
             body = "Typing stopped partway because the active box changed or couldn't be verified. Check the text box before copying."
-            if show_card:
-                self._card(title, body + " " + kept,
-                           seconds=60, buttons=[("Copy", lambda: set_clipboard_text(shown_text)), ("Close", lambda: None)])
-            return False, (title, body)
-        if ok == "paste_unconfirmed":
+        elif ok == "paste_unconfirmed":
             title, body = "Cleaned text ready", "Check the text box before copying. Windows did not confirm the paste."
-            if show_card:
-                self._card(title, body + " " + kept,
-                           seconds=60, buttons=[("Copy", lambda: set_clipboard_text(shown_text)), ("Close", lambda: None)])
-            return False, (title, body)
-        if abort_problem[0] is not None:
+        elif abort_problem[0] is not None:
             p = abort_problem[0]
-            if show_card:
-                self._card(p[0], p[1] + kept,
-                           seconds=60, buttons=[("Copy", lambda: set_clipboard_text(shown_text)), ("Close", lambda: None)])
-            return False, (p[0], p[1].rstrip())
-        title, body = "Cleaned text ready", f"Your {what} couldn't be typed cleanly in place right now."
+            title, body = p[0], p[1].rstrip()
+        else:
+            title, body = "Cleaned text ready", f"Your {what} couldn't be typed cleanly in place right now."
+        delivery_state["card_title"] = title
+        delivery_state["card_body"] = body
+        full_body = f"{body} {kept}".strip() if not body.endswith(" ") else f"{body}{kept}"
+        if delivery_state["restore_failed"]:
+            title = "Clipboard wasn't restored"
+            full_body = f"{body} Windows couldn't put your earlier clipboard back. {kept}".strip()
         if not self._quitting and show_card:
-            self._card(title, body + " " + kept,
-                       seconds=60, buttons=[("Copy", lambda: set_clipboard_text(shown_text)), ("Close", lambda: None)])
+            delivery_state["recovery_shown"] = True
+            self._card(title, full_body, seconds=60,
+                       buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)])
         return False, (title, body)
 
     @staticmethod
@@ -2157,13 +2346,17 @@ class VoiceTool:
         last = getattr(self, "_last_insert", None)
         before = last["text"] if last and last["hwnd"] == target and time.monotonic() - last["at"] <= light_keys.CONTINUE_SECONDS else ""
         typing = light_keys.continue_dictation(text, before)
-        typed = bool(text) and self._deliver(t, typing, target, "dictation", dest=dest, kept=kept, copy_text=text)
-        if typed:
-            self._last_insert = {"hwnd": target, "text": typing, "at": time.monotonic()}
-            if history_status == "failed" and not self._quitting:
-                self._card("Couldn't save to History",
-                           "Chirpy typed your words, but couldn't save them to History. You can copy them here.",
-                           seconds=60, buttons=[("Copy", lambda: set_clipboard_text(text)), ("Close", lambda: None)])
+        self._current_history_unsaved = (history_status == "failed")
+        try:
+            typed = bool(text) and self._deliver(t, typing, target, "dictation", dest=dest, kept=kept, copy_text=text)
+            if typed:
+                self._last_insert = {"hwnd": target, "text": typing, "at": time.monotonic()}
+                if history_status == "failed" and not self._quitting and not self._last_restore_failed:
+                    self._card("Couldn't save to History",
+                               "Chirpy typed your words, but couldn't save them to History. You can copy them here.",
+                               seconds=60, buttons=[("Copy", lambda: set_clipboard_text(text)), ("Close", lambda: None)])
+        finally:
+            self._current_history_unsaved = False
         self._done(typed or not text)
         usual_words.count_dictation(corrections.USUAL, text, history=HERE / "history.jsonl", on=keep and history_status == "saved", changed=bool(usual))
 
@@ -2299,6 +2492,11 @@ def _start_settings():
         log.warning(problem)
     _NOTICE["text"] = notice
 
+def stop_event_name(install_dir=HERE):
+    norm = str(Path(install_dir).resolve()).rstrip("\\/").lower().encode("utf-8")
+    return "Local\\Chirpy-Stop-" + hashlib.sha256(norm).hexdigest()[:16]
+
+
 def main():
     hide_console_windows()
     screen_layout.make_dpi_aware()
@@ -2307,6 +2505,7 @@ def main():
     suffix = os.environ.get("VOICETOOL_INSTANCE", "") or ("test" if test else "")
     mutex_name = MUTEX_NAME + (f"-{suffix}" if suffix else "")
     event_name = OPEN_SETTINGS_EVENT + (f"-{suffix}" if suffix else "")
+    quit_event_name = stop_event_name(HERE) + (f"-{suffix}" if suffix else "")
     if test:
         os.environ.setdefault("VOICETOOL_TASK", "VoiceTool-test-none")
         light_keys.force(CONFIG, beeps=False)
@@ -2346,10 +2545,18 @@ def main():
                 tool.ui.put(tool._open_app)
             else:
                 requested.set()
+
+    def wait_for_stop(stop_ev):
+        win32event.WaitForSingleObject(stop_ev, win32event.INFINITE)
+        if tool is not None:
+            tool.ui.put(tool._quit)
+
     try:
 
         event = win32event.CreateEvent(None, False, False, event_name)
+        stop_ev = win32event.CreateEvent(None, True, False, quit_event_name)
         threading.Thread(target=wait_for_requests, args=(event,), daemon=True).start()
+        threading.Thread(target=wait_for_stop, args=(stop_ev,), daemon=True).start()
         _start_settings()
         if test:
             time.sleep(float(os.environ.get("VOICETOOL_TEST_START_DELAY", "0")))
