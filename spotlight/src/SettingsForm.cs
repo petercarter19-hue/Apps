@@ -109,9 +109,8 @@ internal sealed class SettingsForm : Form
     private readonly ThemedTabs _tabs = new() { Size = new Size(420, 412), Margin = new Padding(0, 14, 0, 0) };
     private readonly System.Windows.Forms.Timer _watch = new() { Interval = 250 };
     private readonly System.Windows.Forms.Timer _saveSoon = new() { Interval = 80 };
-    private DateTime _fileStamp;
-    private long _viewStampTicks;
-    private bool _loading, _capturing, _lastPaused;
+    private long _viewStampTicks, _knownDiskStampTicks, _lastSettingsCheckUtcTicks;
+    private bool _loading, _capturing, _lastPaused, _viewUsedFallback;
     private CaptureExclusionOutcome _captureOutcome = CaptureExclusionOutcome.Unverified;
     private Settings _view = new();
 
@@ -446,19 +445,19 @@ internal sealed class SettingsForm : Form
 
     // ---- reading and saving --------------------------------------------------------------------
 
-    private static DateTime Stamp() { try { return File.GetLastWriteTimeUtc(Settings.FilePath); } catch { return default; } }
-
     private void Reload()
     {
-        var view = Settings.Load(out long stampTicks);
-        ApplyLoadedView(view, stampTicks);
+        var view = Settings.Load(out long stampTicks, out bool usedFallback);
+        ApplyLoadedView(view, stampTicks, usedFallback);
     }
 
-    private void ApplyLoadedView(Settings view, long stampTicks)
+    private void ApplyLoadedView(Settings view, long stampTicks, bool usedFallback)
     {
         _view = view;
+        _viewUsedFallback = usedFallback;
         _viewStampTicks = stampTicks;
-        _fileStamp = _viewStampTicks > 0 ? new DateTime(_viewStampTicks, DateTimeKind.Utc) : Stamp();
+        _knownDiskStampTicks = (!view.Unavailable && !usedFallback && stampTicks > 0) ? stampTicks : Settings.FileStampTicks();
+        _lastSettingsCheckUtcTicks = DateTime.UtcNow.Ticks;
         if (_view.QuickBarTheme != _appliedTheme) ApplyTheme(_view.QuickBarTheme == "Dark");
         var now = DateTime.UtcNow;
         bool paused = _view.Enabled && _view.IsPaused(now);
@@ -509,8 +508,8 @@ internal sealed class SettingsForm : Form
     /// <summary>Applies one change on top of the newest saved settings and tells the tray copy (see Settings.Change).</summary>
     private void Persist(Action<Settings> change)
     {
-        var (view, saved, problem, stampTicks) = Settings.ChangeAndReload(change);
-        ApplyLoadedView(view, stampTicks);
+        var (view, saved, problem, stampTicks, usedFallback) = Settings.ChangeAndReload(change);
+        ApplyLoadedView(view, stampTicks, usedFallback);
         if (!saved && !Instance.IsTest && problem is not null)
             MessageBox.Show(this, problem, "Spotlight", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
@@ -529,7 +528,19 @@ internal sealed class SettingsForm : Form
         else { Close(); return; }
         if (_slider.Capture || !Visible) return;
         bool paused = _view.Enabled && _view.IsPaused(DateTime.UtcNow);
-        if (Stamp() != _fileStamp || paused != _lastPaused || Settings.StartsAtSignIn() != _startup.Checked) { Reload(); return; }
+        if (SettingsWatchPolicy.ShouldReload(
+            _view.Unavailable,
+            _viewUsedFallback,
+            _knownDiskStampTicks,
+            Settings.FileStampTicks(),
+            paused != _lastPaused,
+            Settings.StartsAtSignIn() != _startup.Checked,
+            DateTime.UtcNow.Ticks,
+            _lastSettingsCheckUtcTicks))
+        {
+            Reload();
+            return;
+        }
         var outcome = ResolveCaptureOutcome();
         if (outcome != _captureOutcome) { _captureOutcome = outcome; UpdateCaptureNote(); }
     }

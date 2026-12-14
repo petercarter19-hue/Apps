@@ -58,7 +58,28 @@ internal static class Instance
     public static string TrayTitle => TestNs == null ? "Spotlight tray" : $"Spotlight tray [{TestNs}]";
     public static string EntryName => TestNs == null ? "Spotlight" : "Spotlight-test-" + TestNs;
 
-    public static string StateDir => TestNs == null
-        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Spotlight")
-        : TestDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Spotlight-test-" + TestNs);
+    internal static Func<string> LocalAppDataPath { get; set; } = () => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    internal static string? TestDirOverride { get; set; }
+    internal static bool IgnoreEnvTestDirForTests { get; set; }
+
+    internal static string? TryResolveStateDir(string? testNs, string? testDir, string? localAppData)
+    {
+        if (!string.IsNullOrEmpty(testNs))
+        {
+            if (!NsPattern.IsMatch(testNs)) return null;
+            if (testDir is not null)
+                return !string.IsNullOrWhiteSpace(testDir) && Path.IsPathFullyQualified(testDir) ? testDir : null;
+            if (string.IsNullOrWhiteSpace(localAppData) || !Path.IsPathFullyQualified(localAppData)) return null;
+            return Path.Combine(localAppData, "Spotlight-test-" + testNs);
+        }
+        if (string.IsNullOrWhiteSpace(localAppData) || !Path.IsPathFullyQualified(localAppData)) return null;
+        return Path.Combine(localAppData, "Spotlight");
+    }
+
+    public static string? TryStateDir =>
+        TryResolveStateDir(TestNs, TestDirOverride ?? (IgnoreEnvTestDirForTests ? null : TestDir), LocalAppDataPath());
+
+    public static bool HasValidStateDir => TryStateDir is not null;
+
+    public static string StateDir => TryStateDir ?? "";
 }

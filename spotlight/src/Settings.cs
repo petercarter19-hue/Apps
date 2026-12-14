@@ -64,10 +64,16 @@ internal sealed class Settings
         return new EngineOptions(Strengths.Clamp(DimPercent), Tint, SoftEdge, OneScreenOnly, HideFromCapture, skip, AreaMode ? AreaBox : null, LightNotifications, KeepShellBright);
     }
 
+    private static bool HasValidDir => Instance.HasValidStateDir;
     public static string Dir => Instance.StateDir;
-    internal static string FilePath => Path.Combine(Dir, "settings.json");
-    internal static string CaptureStatusPath => Path.Combine(Dir, "capture-status.json");
-    internal static long FileStampTicks() { try { return File.Exists(FilePath) ? File.GetLastWriteTimeUtc(FilePath).Ticks : 0; } catch { return 0; } }
+    internal static string FilePath => Instance.TryStateDir is { } d ? Path.Combine(d, "settings.json") : "";
+    internal static string CaptureStatusPath => Instance.TryStateDir is { } d ? Path.Combine(d, "capture-status.json") : "";
+    internal static long FileStampTicks()
+    {
+        if (!HasValidDir) return 0;
+        try { return File.Exists(FilePath) ? File.GetLastWriteTimeUtc(FilePath).Ticks : 0; }
+        catch { return 0; }
+    }
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
     [JsonIgnore] public Hotkey ParsedHotkey => Spotlight.Hotkey.TryParse(Hotkey, out var h) ? h : Spotlight.Hotkey.Default;
@@ -87,6 +93,7 @@ internal sealed class Settings
 
     private static string? _lastGoodJson;
     private static long _lastGoodStampTicks;
+    internal static Action? OnBeforeRecoveryLockForTests { get; set; }
     internal static void ForgetLastGood() { _lastGoodJson = null; _lastGoodStampTicks = 0; } // for tests: act like a fresh start of the program
 
     /// <summary>Reads settings.json, looking again a few times if it is busy or half written. Null if it could not be read at all.</summary>
@@ -106,10 +113,11 @@ internal sealed class Settings
     private static Settings Parse(string text)
     {
         long unused = 0;
-        return Parse(text, out _, ref unused);
+        bool unusedFallback = false;
+        return Parse(text, out _, ref unused, ref unusedFallback, holdsSettingsLock: false);
     }
 
-    private static Settings Parse(string text, out bool backupFailed, ref long stampTicks)
+    private static Settings Parse(string text, out bool backupFailed, ref long stampTicks, ref bool usedFallback, bool holdsSettingsLock)
     {
         backupFailed = false;
         try { var ok = Normalize(text); _lastGoodJson = text; _lastGoodStampTicks = stampTicks; return ok; }
@@ -128,7 +136,63 @@ internal sealed class Settings
                 catch (Exception ex2) when (ex2 is JsonException or InvalidOperationException) { }
             }
         }
-        return NormalizeTolerant(text, out backupFailed);
+
+        if (holdsSettingsLock)
+            return NormalizeTolerant(text, out backupFailed, requireBackup: true);
+
+        // Coordinate damaged-file recovery under SettingsLockName and revalidate FilePath before backing up,
+        // so a stale unlocked reader can never overwrite settings.bad.json with a later writer's repaired file.
+        OnBeforeRecoveryLockForTests?.Invoke();
+        using var gate = new Mutex(false, Instance.SettingsLockName);
+        bool held = false;
+        try { held = gate.WaitOne(4000); }
+        catch (AbandonedMutexException) { held = true; }
+        try
+        {
+            if (!held)
+            {
+                usedFallback = true;
+                backupFailed = true;
+                if (_lastGoodJson is { } g) { stampTicks = _lastGoodStampTicks; return Normalize(g); }
+                stampTicks = 0;
+                return Unreadable();
+            }
+            if (!HasValidDir)
+            {
+                usedFallback = true;
+                backupFailed = true;
+                stampTicks = 0;
+                return Unreadable();
+            }
+            if (!File.Exists(FilePath))
+            {
+                var created = LoadOrCreateLocked(out stampTicks, out usedFallback);
+                return created;
+            }
+            long sUnderLock = FileStampTicks();
+            var freshText = ReadFileText(out _);
+            if (freshText is null)
+            {
+                usedFallback = true;
+                backupFailed = true;
+                if (_lastGoodJson is { } g2) { stampTicks = _lastGoodStampTicks; return Normalize(g2); }
+                stampTicks = 0;
+                return Unreadable();
+            }
+            stampTicks = sUnderLock;
+            try
+            {
+                var repaired = Normalize(freshText);
+                _lastGoodJson = freshText;
+                _lastGoodStampTicks = stampTicks;
+                return repaired;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                return NormalizeTolerant(freshText, out backupFailed, requireBackup: true);
+            }
+        }
+        finally { if (held) { try { gate.ReleaseMutex(); } catch { } } }
     }
 
     /// <summary>
@@ -138,6 +202,12 @@ internal sealed class Settings
     private static Settings LoadOrCreateUnderLock(out long stampTicks, out bool usedFallback)
     {
         usedFallback = false;
+        if (!HasValidDir)
+        {
+            usedFallback = true;
+            stampTicks = 0;
+            return Unreadable();
+        }
         using var gate = new Mutex(false, Instance.SettingsLockName);
         bool held = false;
         try { held = gate.WaitOne(4000); }
@@ -151,32 +221,38 @@ internal sealed class Settings
                 stampTicks = 0;
                 return Unreadable();
             }
-            if (File.Exists(FilePath))
-            {
-                long s1 = FileStampTicks();
-                var text = ReadFileText(out _);
-                if (text is not null)
-                {
-                    long s2 = FileStampTicks();
-                    if (s1 != s2)
-                    {
-                        var retry = ReadFileText(out _);
-                        if (retry is not null) { text = retry; s1 = FileStampTicks(); }
-                    }
-                    stampTicks = s1;
-                    return Parse(text, out _, ref stampTicks);
-                }
-                usedFallback = true;
-                if (_lastGoodJson is { } g2) { stampTicks = _lastGoodStampTicks; return Normalize(g2); }
-                stampTicks = 0;
-                return Unreadable();
-            }
-            var fresh = new Settings { FirstRun = true };
-            fresh.Save();
-            stampTicks = FileStampTicks();
-            return fresh;
+            return LoadOrCreateLocked(out stampTicks, out usedFallback);
         }
         finally { if (held) { try { gate.ReleaseMutex(); } catch { } } }
+    }
+
+    private static Settings LoadOrCreateLocked(out long stampTicks, out bool usedFallback)
+    {
+        usedFallback = false;
+        if (File.Exists(FilePath))
+        {
+            long s1 = FileStampTicks();
+            var text = ReadFileText(out _);
+            if (text is not null)
+            {
+                long s2 = FileStampTicks();
+                if (s1 != s2)
+                {
+                    var retry = ReadFileText(out _);
+                    if (retry is not null) { text = retry; s1 = FileStampTicks(); }
+                }
+                stampTicks = s1;
+                return Parse(text, out _, ref stampTicks, ref usedFallback, holdsSettingsLock: true);
+            }
+            usedFallback = true;
+            if (_lastGoodJson is { } g2) { stampTicks = _lastGoodStampTicks; return Normalize(g2); }
+            stampTicks = 0;
+            return Unreadable();
+        }
+        var fresh = new Settings { FirstRun = true };
+        fresh.Save();
+        stampTicks = FileStampTicks();
+        return fresh;
     }
 
     public static Settings Load() => Load(out _, out _);
@@ -187,6 +263,12 @@ internal sealed class Settings
     {
         stampTicks = 0;
         usedFallback = false;
+        _problem = null;
+        if (!HasValidDir)
+        {
+            usedFallback = true;
+            return Unreadable();
+        }
         try
         {
             if (File.Exists(FilePath))
@@ -209,7 +291,7 @@ internal sealed class Settings
                     return Unreadable();
                 }
                 stampTicks = s1;
-                return Parse(text, out _, ref stampTicks);
+                return Parse(text, out _, ref stampTicks, ref usedFallback, holdsSettingsLock: false);
             }
             return LoadOrCreateUnderLock(out stampTicks, out usedFallback);
         }
@@ -231,6 +313,12 @@ internal sealed class Settings
 
     internal static (Settings Settings, bool Saved, long StampTicks) EditWithStamp(Action<Settings> change)
     {
+        _problem = null;
+        if (!HasValidDir)
+        {
+            Log.WriteOnce(new DirectoryNotFoundException("Local application data folder is unavailable."));
+            return (Unreadable(), false, 0);
+        }
         using var gate = new Mutex(false, Instance.SettingsLockName);
         bool held = false;
         try { held = gate.WaitOne(4000); }
@@ -241,8 +329,8 @@ internal sealed class Settings
             {
                 // Another copy still holds the lock: changing now could overwrite its newer choice. Do nothing and say so.
                 Log.WriteOnce(new TimeoutException("settings.json was busy: the change was not applied"));
-                _problem ??= "Spotlight could not save that change because its settings file was busy. Please try again.";
                 var fallback = Load(out long stamp);
+                _problem = "Spotlight could not save that change because its settings file was busy. Please try again.";
                 return (fallback, false, stamp);
             }
             string? current = null;
@@ -250,22 +338,31 @@ internal sealed class Settings
             {
                 // The file exists but cannot be read right now: an edit built on defaults would overwrite the user's real choices.
                 Log.WriteOnce(readError ?? new IOException("settings.json could not be read"));
-                _problem ??= "Spotlight could not save that change because its settings file could not be read just now. Please try again.";
                 var fallback = Load(out long stamp);
+                _problem = "Spotlight could not save that change because its settings file could not be read just now. Please try again.";
                 return (fallback, false, stamp);
             }
             bool backupFailed = false;
+            bool unusedFallback = false;
             long editStamp = FileStampTicks();
-            var s = current is null ? Load(out editStamp, out _) : Parse(current, out backupFailed, ref editStamp); // the text just read: no second read that could fall back to defaults
+            var before = current is null
+                ? LoadOrCreateLocked(out editStamp, out unusedFallback)
+                : Parse(current, out backupFailed, ref editStamp, ref unusedFallback, holdsSettingsLock: true); // the text just read: no second read that could fall back to defaults
             if (backupFailed)
             {
                 Log.WriteOnce(new IOException("settings.json could not be backed up to settings.bad.json: the change was not applied"));
                 _problem = "Spotlight could not back up its damaged settings file as settings.bad.json, so it kept the original file and did not save this change. Please try again.";
-                return (s, false, FileStampTicks());
+                return (before, false, FileStampTicks());
             }
-            change(s);
-            bool saved = s.Save();
-            return (s, saved, FileStampTicks());
+            if (before.Unavailable)
+                return (before, false, 0);
+
+            var candidate = Normalize(JsonSerializer.Serialize(before));
+            change(candidate);
+            bool saved = candidate.Save();
+            if (!saved)
+                return (before, false, FileStampTicks());
+            return (candidate, true, FileStampTicks());
         }
         finally { if (held) { try { gate.ReleaseMutex(); } catch { } } }
     }
@@ -289,17 +386,17 @@ internal sealed class Settings
     /// Applies a setting change and reloads the resulting view without letting a subsequent Load overwrite
     /// an edit-refused problem message.
     /// </summary>
-    internal static (Settings View, bool Saved, string? Problem, long StampTicks) ChangeAndReload(Action<Settings> change)
+    internal static (Settings View, bool Saved, string? Problem, long StampTicks, bool UsedFallback) ChangeAndReload(Action<Settings> change)
     {
         bool saved = Change(change);
         string? problem = saved ? null : TakeProblem();
-        var view = Load(out long stampTicks);
+        var view = Load(out long stampTicks, out bool usedFallback);
         if (!saved)
         {
             problem ??= TakeProblem();
             TakeProblem();
         }
-        return (view, saved, problem, stampTicks);
+        return (view, saved, problem, stampTicks, usedFallback);
     }
 
     /// <summary>Reads settings.json text. A version 1.0.0 file (Strength, no DimPercent) keeps its darkness; a bad number is pulled into range.</summary>
@@ -326,9 +423,9 @@ internal sealed class Settings
     /// A damaged file: keep every field that still reads fine (one bad field must not cost the user all the others), save a copy of the
     /// damaged file as settings.bad.json, and remember a message so the tray can say so once.
     /// </summary>
-    internal static Settings NormalizeTolerant(string json) => NormalizeTolerant(json, out _);
+    internal static Settings NormalizeTolerant(string json) => NormalizeTolerant(json, out _, requireBackup: false);
 
-    private static Settings NormalizeTolerant(string json, out bool backupFailed)
+    private static Settings NormalizeTolerant(string json, out bool backupFailed, bool requireBackup)
     {
         backupFailed = false;
         var s = new Settings(); bool hasPercent = false, skipped = false;
@@ -337,20 +434,34 @@ internal sealed class Settings
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
-                foreach (var prop in typeof(Settings).GetProperties())
+                var props = typeof(Settings).GetProperties()
+                    .Where(p => p.CanWrite && !p.GetCustomAttributes(typeof(JsonIgnoreAttribute), false).Any(a => ((JsonIgnoreAttribute)a).Condition == JsonIgnoreCondition.Always))
+                    .ToDictionary(p => p.Name, StringComparer.Ordinal);
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in doc.RootElement.EnumerateObject())
                 {
-                    if (!prop.CanWrite || prop.GetCustomAttributes(typeof(JsonIgnoreAttribute), false).Any(a => ((JsonIgnoreAttribute)a).Condition == JsonIgnoreCondition.Always)) continue;
-                    var match = doc.RootElement.EnumerateObject().FirstOrDefault(x => x.Name == prop.Name);
-                    if (match.Value.ValueKind == JsonValueKind.Undefined) continue;
-                    try { prop.SetValue(s, JsonSerializer.Deserialize(match.Value.GetRawText(), prop.PropertyType)); if (prop.Name == "DimPercent") hasPercent = true; }
+                    if (!seen.Add(entry.Name)) skipped = true;
+                    if (!props.TryGetValue(entry.Name, out var prop)) continue;
+                    try
+                    {
+                        var val = JsonSerializer.Deserialize(entry.Value.GetRawText(), prop.PropertyType);
+                        prop.SetValue(s, val);
+                        if (prop.Name == "DimPercent") hasPercent = true;
+                    }
                     catch (Exception) { skipped = true; }
                 }
             }
             else skipped = true;
         }
         catch (JsonException) { skipped = true; }
-        if (skipped)
+        if (skipped || requireBackup)
         {
+            if (!HasValidDir)
+            {
+                backupFailed = true;
+                _problem = "Spotlight could not read part of its settings file, and its local settings folder is unavailable.";
+                return Fix(s, hasPercent);
+            }
             string badPath = Path.Combine(Dir, "settings.bad.json");
             string badTmp = Path.Combine(Dir, "settings.bad.json.tmp");
             bool backedUp = false;
@@ -398,6 +509,12 @@ internal sealed class Settings
 
     public bool Save()
     {
+        if (!HasValidDir)
+        {
+            Log.WriteOnce(new DirectoryNotFoundException("Local application data folder is unavailable."));
+            _problem = "Spotlight could not save your settings just now (the settings folder is unavailable). Your last choices are still in use.";
+            return false;
+        }
         try
         {
             Directory.CreateDirectory(Dir);
@@ -426,7 +543,7 @@ internal sealed class Settings
         catch (Exception ex)
         {
             Log.Write(ex);
-            _problem ??= "Spotlight could not save your settings just now (the file may be locked or the disk full). Your last choices are still in use.";
+            _problem = "Spotlight could not save your settings just now (the file may be locked or the disk full). Your last choices are still in use.";
             return false;
         }
     }
@@ -436,13 +553,13 @@ internal sealed class Settings
     public static bool IsTempCopy =>
         Environment.ProcessPath?.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase) == true;
 
-    private static string StartupFile => Path.Combine(Dir, "startup-entry.txt");
+    private static string StartupFile => Instance.TryStateDir is { } d ? Path.Combine(d, "startup-entry.txt") : "";
 
     public static bool StartsAtSignIn()
     {
         try
         {
-            if (Instance.IsTest) return File.Exists(StartupFile) && File.ReadAllText(StartupFile).Length > 0;
+            if (Instance.IsTest) return HasValidDir && File.Exists(StartupFile) && File.ReadAllText(StartupFile).Length > 0;
             using var key = Registry.CurrentUser.OpenSubKey(RunKey);
             return key?.GetValue(Instance.EntryName) is string s && s.Length > 0;
         }
@@ -455,9 +572,10 @@ internal sealed class Settings
         {
             if (Instance.IsTest)
             {
+                if (!HasValidDir) return;
                 Directory.CreateDirectory(Dir);
                 if (on) File.WriteAllText(StartupFile, $"\"{Environment.ProcessPath}\"");
-                else File.Delete(StartupFile);
+                else if (File.Exists(StartupFile)) File.Delete(StartupFile);
                 return;
             }
             using var key = Registry.CurrentUser.CreateSubKey(RunKey);
@@ -482,7 +600,7 @@ internal sealed class Settings
             string want = $"\"{Environment.ProcessPath}\"";
             if (Instance.IsTest)
             {
-                if (File.Exists(StartupFile) && File.ReadAllText(StartupFile) is { Length: > 0 } t && t != want) File.WriteAllText(StartupFile, want);
+                if (HasValidDir && File.Exists(StartupFile) && File.ReadAllText(StartupFile) is { Length: > 0 } t && t != want) File.WriteAllText(StartupFile, want);
                 return;
             }
             if (!IsInstalledCopy(Environment.ProcessPath, File.Exists)) return;
@@ -510,10 +628,11 @@ internal static class Log
     {
         try
         {
-            Directory.CreateDirectory(Settings.Dir);
-            var logPath = Path.Combine(Settings.Dir, "log.txt");
+            if (Instance.TryStateDir is not { } dir || !Path.IsPathFullyQualified(dir)) return;
+            Directory.CreateDirectory(dir);
+            var logPath = Path.Combine(dir, "log.txt");
             if (File.Exists(logPath) && new FileInfo(logPath).Length > 200_000) File.Delete(logPath); // the log never grows without limit
-            File.AppendAllText(Path.Combine(Settings.Dir, "log.txt"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {ex}{Environment.NewLine}");
+            File.AppendAllText(logPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {ex}{Environment.NewLine}");
         }
         catch { }
     }

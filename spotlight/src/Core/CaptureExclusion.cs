@@ -70,6 +70,7 @@ internal static class CaptureStatusStore
 {
     public static bool Write(string path, CaptureStatusSnapshot snapshot)
     {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
         string tmp = path + ".tmp";
         try
         {
@@ -109,6 +110,7 @@ internal static class CaptureStatusStore
 
     public static (CaptureStatusSnapshot? Snapshot, bool ReadError) Read(string path)
     {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return (null, true);
         try
         {
             if (!File.Exists(path)) return (null, false);
@@ -130,8 +132,31 @@ internal static class CaptureStatusStore
 
     public static void TryDelete(string path)
     {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return;
         try { if (File.Exists(path)) File.Delete(path); } catch { }
         try { if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp"); } catch { }
+    }
+}
+
+internal static class SettingsWatchPolicy
+{
+    public const long RetryIntervalTicks = TimeSpan.TicksPerMillisecond * 750;
+
+    public static bool ShouldReload(
+        bool viewUnavailable,
+        bool viewUsedFallback,
+        long knownFileStampTicks,
+        long diskStampTicks,
+        bool pausedChanged,
+        bool startupChanged,
+        long nowUtcTicks,
+        long lastCheckUtcTicks)
+    {
+        if (diskStampTicks != knownFileStampTicks || pausedChanged || startupChanged)
+            return true;
+        if (viewUnavailable || viewUsedFallback)
+            return nowUtcTicks - lastCheckUtcTicks >= RetryIntervalTicks;
+        return false;
     }
 }
 

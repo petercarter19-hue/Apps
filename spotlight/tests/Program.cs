@@ -835,7 +835,7 @@ Test("failed Change preserves refused-edit message across Reload and does not si
 
     using (var lockBad = new FileStream(badPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
     {
-        var (_, saved, problem, _) = Settings.ChangeAndReload(s => s.DimPercent = 90);
+        var (_, saved, problem, _, _) = Settings.ChangeAndReload(s => s.DimPercent = 90);
         Expect(!saved, "ChangeAndReload returns false when backup is locked");
         Expect(!reloadEvt.WaitOne(0), "failed Settings.Change must not signal ReloadEventName");
         Expect(problem is not null && problem.Contains("did not save this change", StringComparison.OrdinalIgnoreCase),
@@ -912,6 +912,252 @@ Test("failed Change preserves refused-edit message across Reload and does not si
     }
     CaptureStatusStore.TryDelete(statusPath);
     Settings.TakeProblem();
+});
+Test("strict parse failure on duplicate malformed field still requires backup and preserves exact bytes when backup fails", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var badPath = Path.Combine(dir, "settings.bad.json");
+    try { File.Delete(badPath); } catch { }
+    try { if (Directory.Exists(badPath)) Directory.Delete(badPath, true); } catch { }
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+
+    const string dupDamaged = "{\"DimPercent\":70,\"DimPercent\":\"oops\"}";
+    File.WriteAllText(settingsFile, dupDamaged);
+    File.WriteAllText(badPath, "{\"DimPercent\":11}");
+
+    using (var lockBad = new FileStream(badPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var (_, saved, problem, _, _) = Settings.ChangeAndReload(s => s.DimPercent = 82);
+        Expect(!saved, "Edit must be refused when duplicate-field damaged file cannot be backed up");
+        Eq(File.ReadAllText(settingsFile), dupDamaged, "exact damaged duplicate-field bytes preserved");
+        Expect(problem is not null && problem.Contains("did not save", StringComparison.OrdinalIgnoreCase),
+            $"refused-edit problem reported: {problem}");
+    }
+
+    // Retry once unlocked: exact original bytes backed up and edit succeeds.
+    var (retried, savedRetry, _) = Settings.EditWithStamp(s => s.DimPercent = 82);
+    Expect(savedRetry && retried.DimPercent == 82, "retry succeeds once backup is writable");
+    Eq(File.ReadAllText(badPath), dupDamaged, "exact duplicate-field damaged bytes copied to settings.bad.json");
+    Eq(Settings.Load().DimPercent, 82, "repaired settings saved");
+    Settings.TakeProblem();
+});
+Test("successful recovery backup never masks a subsequent Save failure or leaks unsaved edits", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var badPath = Path.Combine(dir, "settings.bad.json");
+    var tmpDirBlock = settingsFile + ".tmp";
+    try { File.Delete(badPath); } catch { }
+    try { if (Directory.Exists(tmpDirBlock)) Directory.Delete(tmpDirBlock, true); } catch { }
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+
+    const string damaged = "{\"DimPercent\":45,\"SoftEdge\":\"oops\"}";
+    File.WriteAllText(settingsFile, damaged);
+    Directory.CreateDirectory(tmpDirBlock); // blocks s.Save() while backup to settings.bad.json succeeds
+    using var reloadEvt = new EventWaitHandle(false, EventResetMode.AutoReset, Instance.ReloadEventName);
+    reloadEvt.Reset();
+    try
+    {
+        var (editResult, savedEdit, _) = Settings.EditWithStamp(s => s.DimPercent = 93);
+        Expect(!savedEdit, "EditWithStamp returns saved=false when Save fails");
+        Expect(editResult.DimPercent != 93, $"failed EditWithStamp must not return unsaved mutation (got {editResult.DimPercent})");
+        var editProblem = Settings.TakeProblem();
+        Expect(editProblem is not null && editProblem.Contains("could not save", StringComparison.OrdinalIgnoreCase),
+            $"Save failure problem must not be masked by backup success: {editProblem}");
+
+        var (view, savedChange, changeProblem, _, _) = Settings.ChangeAndReload(s => s.DimPercent = 94);
+        Expect(!savedChange, "ChangeAndReload returns saved=false");
+        Expect(!reloadEvt.WaitOne(0), "failed ChangeAndReload must not signal reload");
+        Expect(view.DimPercent != 94, "reloaded view keeps persisted DimPercent");
+        Expect(changeProblem is not null && changeProblem.Contains("could not save", StringComparison.OrdinalIgnoreCase),
+            $"ChangeAndReload must surface save failure, not backup success: {changeProblem}");
+        Eq(File.ReadAllText(settingsFile), damaged, "original settings.json untouched while save blocked");
+        Eq(File.ReadAllText(badPath), damaged, "backup copy remains intact");
+    }
+    finally
+    {
+        try { if (Directory.Exists(tmpDirBlock)) Directory.Delete(tmpDirBlock, true); } catch { }
+    }
+
+    var (okView, okSaved, okProblem, _, _) = Settings.ChangeAndReload(s => s.DimPercent = 94);
+    Expect(okSaved && okView.DimPercent == 94 && okProblem is null, "retry after unblocking save succeeds cleanly");
+    Settings.TakeProblem();
+});
+Test("stale reader pausing before recovery lock never overwrites settings.bad.json after another writer repairs settings.json", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var badPath = Path.Combine(dir, "settings.bad.json");
+    try { File.Delete(badPath); } catch { }
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+
+    const string damagedBytes = "{\"DimPercent\":37,\"SoftEdge\":\"oops\"}";
+    File.WriteAllText(settingsFile, damagedBytes);
+
+    using var readerPaused = new ManualResetEventSlim(false);
+    using var allowReaderProceed = new ManualResetEventSlim(false);
+    int hookCalls = 0;
+    Settings.OnBeforeRecoveryLockForTests = () =>
+    {
+        if (Interlocked.Increment(ref hookCalls) == 1)
+        {
+            readerPaused.Set();
+            allowReaderProceed.Wait(5000);
+        }
+    };
+
+    try
+    {
+        var reader1Task = Task.Run(() => Settings.Load());
+        Expect(readerPaused.Wait(4000), "reader1 paused after reading damaged settings.json");
+
+        // While reader1 is paused with stale damaged text, writer repairs settings.json and backs up damagedBytes.
+        var (edited, saved, _) = Settings.EditWithStamp(s => s.DimPercent = 85);
+        Expect(saved && edited.DimPercent == 85, "writer repaired settings.json");
+        Eq(File.ReadAllText(badPath), damagedBytes, "writer preserved exact damaged bytes in settings.bad.json");
+
+        // Now release reader1 and run a second reader; neither may clobber settings.bad.json with the repaired file.
+        allowReaderProceed.Set();
+        var reader1 = reader1Task.Result;
+        var reader2 = Settings.Load();
+        Eq(reader1.DimPercent, 85, "stale reader1 discards stale text and reads repaired settings");
+        Eq(reader2.DimPercent, 85, "reader2 reads repaired settings");
+        Eq(File.ReadAllText(badPath), damagedBytes, "settings.bad.json still holds exact original damaged bytes after both readers finish");
+        Eq(Settings.Load().DimPercent, 85, "main settings.json holds repaired choices");
+    }
+    finally
+    {
+        Settings.OnBeforeRecoveryLockForTests = null;
+        Settings.TakeProblem();
+    }
+});
+Test("settings watch policy retries unavailable view after bounded delay and recovers automatically without timestamp change", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var statusPath = Settings.CaptureStatusPath;
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+
+    var (_, saved, t1) = Settings.EditWithStamp(s => { s.Enabled = true; s.HideFromCapture = true; });
+    Expect(saved && t1 > 0, "initial settings saved");
+    const long startTicks = 987654321L;
+    Func<int, long, bool> alivePid = (pid, ticks) => pid == 4242 && ticks == startTicks;
+    using var staleEvt = new EventWaitHandle(true, EventResetMode.ManualReset, Instance.CaptureStatusStaleEventName);
+    Expect(CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t1, true, CaptureExclusionOutcome.ConfirmedOn),
+        () => staleEvt.Set(), () => staleEvt.Reset()), "tray snapshot published at t1");
+
+    Settings.ForgetLastGood();
+    long t0 = 1_000_000_000L;
+    Settings initialView;
+    long initialStamp;
+    bool initialFallback;
+    long diskStampWhileLocked;
+    using (var lockSettings = new FileStream(settingsFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        initialView = Settings.Load(out initialStamp, out initialFallback);
+        diskStampWhileLocked = Settings.FileStampTicks();
+        Expect(initialView.Unavailable && initialFallback && initialStamp == 0, "initial locked Load returns Unavailable with stamp 0");
+        Eq(CaptureExclusionEvaluator.ResolveForSettings(!initialView.Unavailable, initialView.HideFromCapture, initialStamp,
+            CaptureStatusStore.Read(statusPath).Snapshot, false, staleEvt.WaitOne(0), true, alivePid),
+            CaptureExclusionOutcome.Unverified, "while unavailable, sharing status is Unverified");
+
+        Expect(!SettingsWatchPolicy.ShouldReload(initialView.Unavailable, initialFallback, diskStampWhileLocked, diskStampWhileLocked, false, false,
+            t0 + TimeSpan.TicksPerMillisecond * 250, t0), "does not hammer locked file before bounded retry interval");
+    }
+
+    // Unlocked without modifying file timestamp (diskStamp == diskStampWhileLocked).
+    Eq(Settings.FileStampTicks(), diskStampWhileLocked, "file timestamp unchanged after unlock");
+    Expect(SettingsWatchPolicy.ShouldReload(initialView.Unavailable, initialFallback, diskStampWhileLocked, diskStampWhileLocked, false, false,
+        t0 + SettingsWatchPolicy.RetryIntervalTicks, t0), "bounded retry triggers reload even when timestamp is unchanged");
+
+    var recovered = Settings.Load(out long recStamp, out bool recFallback);
+    Expect(!recovered.Unavailable && !recFallback && recovered.Enabled && recovered.HideFromCapture && recStamp == t1,
+        "automatic reload recovers Enabled, HideFromCapture, and stamp without user edit");
+    var (snap, err) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(!recovered.Unavailable, recovered.HideFromCapture, recStamp, snap, err, staleEvt.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.ConfirmedOn, "sharing result automatically recovers to ConfirmedOn");
+    CaptureStatusStore.TryDelete(statusPath);
+    Settings.TakeProblem();
+});
+Test("unresolved local data root refuses relative reads, writes, and deletions in CWD decoys and recovers once resolved", () =>
+{
+    var fakeCwd = Path.Combine(Path.GetTempPath(), "spotlight-fake-cwd-" + ns);
+    var fakeSpot = Path.Combine(fakeCwd, "Spotlight");
+    var resolvedRoot = Path.Combine(Path.GetTempPath(), "spotlight-resolved-root-" + ns);
+    Directory.CreateDirectory(fakeCwd);
+    Directory.CreateDirectory(fakeSpot);
+
+    var decoys = new Dictionary<string, string>
+    {
+        [Path.Combine(fakeCwd, "settings.json")] = "{\"decoy\":\"cwd-settings\"}",
+        [Path.Combine(fakeCwd, "capture-status.json")] = "{\"decoy\":\"cwd-status\"}",
+        [Path.Combine(fakeCwd, "log.txt")] = "cwd-log",
+        [Path.Combine(fakeSpot, "settings.json")] = "{\"decoy\":\"sub-settings\"}",
+        [Path.Combine(fakeSpot, "settings.bad.json")] = "{\"decoy\":\"sub-bad\"}",
+        [Path.Combine(fakeSpot, "capture-status.json")] = "{\"decoy\":\"sub-status\"}",
+        [Path.Combine(fakeSpot, "capture-status.json.tmp")] = "sub-status-tmp",
+    };
+    foreach (var kv in decoys) File.WriteAllText(kv.Key, kv.Value);
+
+    string origCwd = Environment.CurrentDirectory;
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+    try
+    {
+        Expect(Instance.TryResolveStateDir(null, null, "") is null, "null/empty LocalAppData returns null for production");
+        Expect(Instance.TryResolveStateDir(null, null, "relative\\dir") is null, "relative LocalAppData rejected");
+
+        Environment.CurrentDirectory = fakeCwd;
+        Instance.IgnoreEnvTestDirForTests = true;
+        Instance.LocalAppDataPath = () => "";
+
+        Expect(!Instance.HasValidStateDir && Instance.TryStateDir is null && Instance.StateDir == "", "missing root resolves null/empty, never relative");
+        var badLoad = Settings.Load(out long badStamp, out bool badFallback);
+        Expect(badLoad.Unavailable && badFallback && badStamp == 0, "Load returns Unavailable when storage root missing");
+        var (_, savedMissing, _) = Settings.EditWithStamp(s => s.DimPercent = 55);
+        Expect(!savedMissing, "Edit refused when storage root missing");
+        Log.Write(new InvalidOperationException("should not touch fakeCwd"));
+        Expect(!CaptureStatusStore.Write(Settings.CaptureStatusPath, new CaptureStatusSnapshot(4242, 1, 1, true, CaptureExclusionOutcome.ConfirmedOn)),
+            "CaptureStatusStore.Write refuses empty/relative path");
+        Expect(!CaptureStatusStore.Write("capture-status.json", new CaptureStatusSnapshot(4242, 1, 1, true, CaptureExclusionOutcome.ConfirmedOn)),
+            "CaptureStatusStore.Write refuses relative filename");
+        CaptureStatusStore.TryDelete("capture-status.json");
+        CaptureStatusStore.TryDelete(Path.Combine("Spotlight", "capture-status.json"));
+        var (relSnap, relErr) = CaptureStatusStore.Read("capture-status.json");
+        Expect(relSnap is null && relErr, "CaptureStatusStore.Read refuses relative path fail-closed");
+        Eq(CaptureExclusionEvaluator.ResolveForSettings(!badLoad.Unavailable, true, badStamp, relSnap, relErr, false, true),
+            CaptureExclusionOutcome.Unverified, "unresolved storage evaluates to Unverified");
+
+        foreach (var kv in decoys)
+        {
+            Expect(File.Exists(kv.Key), $"decoy survived untouched: {kv.Key}");
+            Eq(File.ReadAllText(kv.Key), kv.Value, $"decoy content unchanged: {kv.Key}");
+        }
+
+        // Resolve local data root and verify normal recovery without touching fakeCwd decoys.
+        Instance.LocalAppDataPath = () => resolvedRoot;
+        Expect(Instance.HasValidStateDir && Path.IsPathFullyQualified(Instance.StateDir), "resolved root is fully qualified");
+        var (_, savedResolved, tRes) = Settings.EditWithStamp(s => { s.DimPercent = 66; s.HideFromCapture = true; });
+        Expect(savedResolved && tRes > 0, "Edit succeeds once storage root resolved");
+        Expect(CaptureStatusStore.Write(Settings.CaptureStatusPath, new CaptureStatusSnapshot(4242, 987654321L, tRes, true, CaptureExclusionOutcome.ConfirmedOn)),
+            "status Write succeeds in resolved root");
+        var (resSnap, resErr) = CaptureStatusStore.Read(Settings.CaptureStatusPath);
+        Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, tRes, resSnap, resErr, false, true, (p, t) => p == 4242 && t == 987654321L),
+            CaptureExclusionOutcome.ConfirmedOn, "resolved storage recovers ConfirmedOn");
+
+        foreach (var kv in decoys) Eq(File.ReadAllText(kv.Key), kv.Value, $"fakeCwd decoy still untouched after recovery: {kv.Key}");
+    }
+    finally
+    {
+        Environment.CurrentDirectory = origCwd;
+        Instance.LocalAppDataPath = () => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        Instance.IgnoreEnvTestDirForTests = false;
+        Settings.ForgetLastGood();
+        Settings.TakeProblem();
+        try { if (Directory.Exists(fakeCwd)) Directory.Delete(fakeCwd, true); } catch { }
+        try { if (Directory.Exists(resolvedRoot)) Directory.Delete(resolvedRoot, true); } catch { }
+    }
 });
 Test("screen-sharing exclusion: overlay rejection cannot appear applied and recovers on retry", () =>
 {

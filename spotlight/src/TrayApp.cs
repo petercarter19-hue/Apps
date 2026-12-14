@@ -192,7 +192,7 @@ internal sealed class TrayApp : ApplicationContext
         {
             _statusRetryTimer.Stop();
         }
-        else
+        else if (!_settings.Unavailable)
         {
             Log.WriteOnce(new IOException("Could not write capture-status.json; screen-sharing status marked unverified until retry succeeds."));
             if (!_statusRetryTimer.Enabled) _statusRetryTimer.Start();
