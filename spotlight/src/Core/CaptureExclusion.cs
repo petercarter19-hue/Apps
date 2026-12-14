@@ -68,26 +68,54 @@ internal sealed record CaptureStatusSnapshot(
 
 internal static class CaptureStatusStore
 {
-    public static bool Write(string path, CaptureStatusSnapshot snapshot)
+    private static bool TryFullPath(string? path, out string fullPath)
     {
+        fullPath = "";
         if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return false;
-        string tmp = path + ".tmp";
         try
         {
-            string? dir = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            fullPath = Path.GetFullPath(path);
+            return Path.IsPathFullyQualified(fullPath);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void TryDeleteOwnedFile(string fullPath)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(fullPath) && Path.IsPathFullyQualified(fullPath) && File.Exists(fullPath))
+                File.Delete(fullPath);
+        }
+        catch { }
+    }
+
+    public static bool Write(string path, CaptureStatusSnapshot snapshot)
+    {
+        if (!TryFullPath(path, out string fullPath)) return false;
+        string tmp = fullPath + ".tmp";
+        bool wroteTmp = false;
+        try
+        {
+            string? dir = Path.GetDirectoryName(fullPath);
+            if (string.IsNullOrWhiteSpace(dir) || !Path.IsPathFullyQualified(dir)) return false;
+            Directory.CreateDirectory(dir);
             string json = JsonSerializer.Serialize(snapshot);
             File.WriteAllText(tmp, json);
+            wroteTmp = true;
             for (int i = 0; ; i++)
             {
-                try { File.Move(tmp, path, true); break; }
+                try { File.Move(tmp, fullPath, true); break; }
                 catch (Exception ex) when (i < 5 && (ex is IOException or UnauthorizedAccessException)) { Thread.Sleep(20); }
             }
             return true;
         }
         catch
         {
-            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            if (wroteTmp) TryDeleteOwnedFile(tmp);
             return false;
         }
     }
@@ -99,26 +127,27 @@ internal static class CaptureStatusStore
     public static bool Publish(string path, CaptureStatusSnapshot snapshot, Action markStale, Action clearStale)
     {
         markStale();
-        if (Write(path, snapshot))
+        if (!TryFullPath(path, out string fullPath)) return false;
+        if (Write(fullPath, snapshot))
         {
             clearStale();
             return true;
         }
-        TryDelete(path);
+        TryDeleteOwnedFile(fullPath);
         return false;
     }
 
     public static (CaptureStatusSnapshot? Snapshot, bool ReadError) Read(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return (null, true);
+        if (!TryFullPath(path, out string fullPath)) return (null, true);
         try
         {
-            if (!File.Exists(path)) return (null, false);
+            if (!File.Exists(fullPath)) return (null, false);
             string? json = null;
             Exception? last = null;
             for (int i = 0; i < 3 && json is null; i++)
             {
-                try { json = File.ReadAllText(path); }
+                try { json = File.ReadAllText(fullPath); }
                 catch (IOException ex) { last = ex; Thread.Sleep(15); }
                 catch (UnauthorizedAccessException ex) { last = ex; Thread.Sleep(15); }
             }
@@ -132,9 +161,9 @@ internal static class CaptureStatusStore
 
     public static void TryDelete(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return;
-        try { if (File.Exists(path)) File.Delete(path); } catch { }
-        try { if (File.Exists(path + ".tmp")) File.Delete(path + ".tmp"); } catch { }
+        if (!TryFullPath(path, out string fullPath)) return;
+        TryDeleteOwnedFile(fullPath);
+        TryDeleteOwnedFile(fullPath + ".tmp");
     }
 }
 

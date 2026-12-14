@@ -1400,6 +1400,177 @@ Test("screen-sharing exclusion: handles off, pending, failed-off, stale, missing
 
     CaptureStatusStore.TryDelete(statusPath);
 });
+Test("mid-operation lost local data root and source-copy failure preserve working-folder and preexisting temp decoys, then recover", () =>
+{
+    var fakeCwd = Path.Combine(Path.GetTempPath(), "spotlight-midfail-cwd-" + ns);
+    var resolvedRoot = Path.Combine(Path.GetTempPath(), "spotlight-midfail-root-" + ns);
+    var resolvedAppDir = Path.Combine(resolvedRoot, "Spotlight-test-" + ns);
+    Directory.CreateDirectory(fakeCwd);
+    Directory.CreateDirectory(resolvedAppDir);
+
+    var decoys = new Dictionary<string, string>
+    {
+        [Path.Combine(fakeCwd, ".tmp")] = "cwd-dot-tmp-decoy",
+        [Path.Combine(fakeCwd, "settings.json")] = "{\"decoy\":\"cwd-settings\"}",
+        [Path.Combine(fakeCwd, "settings.json.tmp")] = "cwd-settings-tmp-decoy",
+        [Path.Combine(fakeCwd, "settings.bad.json")] = "{\"decoy\":\"cwd-bad\"}",
+        [Path.Combine(fakeCwd, "settings.bad.json.tmp")] = "cwd-bad-tmp-decoy",
+        [Path.Combine(fakeCwd, "capture-status.json")] = "{\"decoy\":\"cwd-status\"}",
+        [Path.Combine(fakeCwd, "capture-status.json.tmp")] = "cwd-status-tmp-decoy",
+        [Path.Combine(fakeCwd, "log.txt")] = "cwd-log-decoy",
+        [Path.Combine(fakeCwd, "startup-entry.txt")] = "cwd-startup-decoy",
+    };
+    foreach (var kv in decoys) File.WriteAllText(kv.Key, kv.Value);
+    void AssertDecoysIntact(string stage)
+    {
+        foreach (var kv in decoys)
+        {
+            Expect(File.Exists(kv.Key), $"[{stage}] decoy preserved: {kv.Key}");
+            Eq(File.ReadAllText(kv.Key), kv.Value, $"[{stage}] decoy content unchanged: {kv.Key}");
+        }
+    }
+
+    string origCwd = Environment.CurrentDirectory;
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+    try
+    {
+        Environment.CurrentDirectory = fakeCwd;
+        Instance.IgnoreEnvTestDirForTests = true;
+
+        void WithCountdownRoot(int validCount, Action action)
+        {
+            int calls = 0;
+            Instance.LocalAppDataPath = () => Interlocked.Increment(ref calls) <= validCount ? resolvedRoot : "";
+            action();
+        }
+
+        // 1) Save() when LocalAppDataPath flips valid -> empty at calls 1..3 (old code wrote relative ".tmp").
+        for (int k = 1; k <= 3; k++)
+        {
+            WithCountdownRoot(k, () =>
+            {
+                var ok = new Settings { DimPercent = 50 + k }.Save();
+                Expect(ok, $"Save with single-op resolution succeeds (k={k})");
+            });
+            AssertDecoysIntact($"Save k={k}");
+        }
+
+        // 2) Failed Save() while settings.json is exclusively locked and LocalAppDataPath flips empty after first read:
+        // must clean only resolved settings.json.tmp, never CWD ".tmp" or CWD log.txt.
+        string resSettings = Path.Combine(resolvedAppDir, "settings.json");
+        string resSettingsTmp = Path.Combine(resolvedAppDir, "settings.json.tmp");
+        using (var lockSettings = new FileStream(resSettings, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            WithCountdownRoot(1, () =>
+            {
+                bool failedSave = new Settings { DimPercent = 88 }.Save();
+                Expect(!failedSave, "Save returns false when target settings.json is locked");
+            });
+        }
+        Expect(!File.Exists(resSettingsTmp), "failed Save cleans its own settings.json.tmp");
+        AssertDecoysIntact("Save locked target");
+
+        // 3) Damaged settings.json during Load() and EditWithStamp() when LocalAppDataPath flips valid -> empty (k=1..5).
+        const string damaged = "{\"DimPercent\":62,\"SoftEdge\":\"oops\"}";
+        string resBad = Path.Combine(resolvedAppDir, "settings.bad.json");
+        string resBadTmp = Path.Combine(resolvedAppDir, "settings.bad.json.tmp");
+        for (int k = 1; k <= 5; k++)
+        {
+            Settings.ForgetLastGood();
+            Settings.TakeProblem();
+            File.WriteAllText(resSettings, damaged);
+            if (File.Exists(resBad)) File.Delete(resBad);
+            WithCountdownRoot(k, () =>
+            {
+                var loaded = Settings.Load(out _, out _);
+                Eq(loaded.DimPercent, 62, $"Load recovers valid fields (k={k})");
+            });
+            Expect(File.Exists(resBad) && File.ReadAllText(resBad) == damaged, $"backup landed in resolved root only (k={k})");
+            Expect(!File.Exists(resBadTmp), $"no leftover settings.bad.json.tmp (k={k})");
+            AssertDecoysIntact($"Load damaged k={k}");
+
+            Settings.ForgetLastGood();
+            Settings.TakeProblem();
+            File.WriteAllText(resSettings, damaged);
+            if (File.Exists(resBad)) File.Delete(resBad);
+            WithCountdownRoot(k, () =>
+            {
+                var (edited, saved, _) = Settings.EditWithStamp(s => s.DimPercent = 64);
+                Expect(saved && edited.DimPercent == 64, $"EditWithStamp succeeds on single-op resolution (k={k})");
+            });
+            Expect(File.Exists(resBad) && File.ReadAllText(resBad) == damaged, $"EditWithStamp backup landed in resolved root (k={k})");
+            AssertDecoysIntact($"EditWithStamp damaged k={k}");
+        }
+
+        // 4) Source-copy failure during backup (settings.json missing -> File.Copy throws):
+        // must preserve BOTH CWD decoys AND a preexisting unrelated settings.bad.json.tmp inside resolvedAppDir.
+        if (File.Exists(resSettings)) File.Delete(resSettings);
+        if (File.Exists(resBad)) File.Delete(resBad);
+        const string preexistingBadTmp = "preexisting-unrelated-bad-tmp";
+        File.WriteAllText(resBadTmp, preexistingBadTmp);
+        for (int k = 1; k <= 3; k++)
+        {
+            Settings.ForgetLastGood();
+            Settings.TakeProblem();
+            WithCountdownRoot(k, () =>
+            {
+                var tol = Settings.NormalizeTolerant(damaged);
+                Eq(tol.DimPercent, 62, $"NormalizeTolerant salvages fields even when source copy fails (k={k})");
+            });
+            Expect(!File.Exists(resBad), $"source-copy failure does not fabricate settings.bad.json (k={k})");
+            Expect(File.Exists(resBadTmp) && File.ReadAllText(resBadTmp) == preexistingBadTmp,
+                $"source-copy failure preserves preexisting unrelated settings.bad.json.tmp it did not create (k={k})");
+            AssertDecoysIntact($"source-copy failure k={k}");
+        }
+        File.Delete(resBadTmp);
+
+        // 5) CaptureStatusStore & startup helpers reject empty/relative paths and preserve preexisting temp files on pre-write failure.
+        WithCountdownRoot(1, () => Settings.SetStartAtSignIn(true));
+        WithCountdownRoot(1, () => Expect(Settings.StartsAtSignIn(), "StartsAtSignIn reads from resolved root"));
+        WithCountdownRoot(0, () => Expect(!Settings.StartsAtSignIn(), "StartsAtSignIn ignores fakeCwd startup decoy when root unavailable"));
+        WithCountdownRoot(1, () => Settings.RefreshStartupPath());
+        AssertDecoysIntact("startup helpers");
+
+        string resStatus = Path.Combine(resolvedAppDir, "capture-status.json");
+        string resStatusTmp = resStatus + ".tmp";
+        const string preexistingStatusTmp = "preexisting-status-tmp";
+        File.WriteAllText(resStatusTmp, preexistingStatusTmp);
+        using (var lockStatusTmp = new FileStream(resStatusTmp, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Expect(!CaptureStatusStore.Write(resStatus, new CaptureStatusSnapshot(4242, 987654321L, 1, true, CaptureExclusionOutcome.ConfirmedOn)),
+                "CaptureStatusStore.Write returns false when preexisting .tmp cannot be written");
+        }
+        Expect(File.Exists(resStatusTmp) && File.ReadAllText(resStatusTmp) == preexistingStatusTmp,
+            "failed pre-write CaptureStatusStore.Write preserves preexisting capture-status.json.tmp");
+        File.Delete(resStatusTmp);
+        AssertDecoysIntact("CaptureStatusStore pre-write failure");
+
+        // 6) Full recovery after outage: restore LocalAppDataPath to resolvedRoot and verify normal backup/save/publish/load.
+        Instance.LocalAppDataPath = () => resolvedRoot;
+        Settings.ForgetLastGood();
+        Settings.TakeProblem();
+        File.WriteAllText(resSettings, damaged);
+        var (recSettings, recSaved, recStamp) = Settings.EditWithStamp(s => { s.DimPercent = 75; s.HideFromCapture = true; });
+        Expect(recSaved && recSettings.DimPercent == 75 && recSettings.HideFromCapture && recStamp > 0, "normal retry/recovery edit succeeds");
+        Eq(File.ReadAllText(resBad), damaged, "recovery backs up exact damaged bytes to resolved settings.bad.json");
+        var statusPath = Settings.CaptureStatusPath;
+        Expect(CaptureStatusStore.Write(statusPath, new CaptureStatusSnapshot(4242, 987654321L, recStamp, true, CaptureExclusionOutcome.ConfirmedOn)),
+            "recovery CaptureStatusStore.Write succeeds");
+        CaptureStatusStore.TryDelete(statusPath);
+        AssertDecoysIntact("full recovery");
+    }
+    finally
+    {
+        Environment.CurrentDirectory = origCwd;
+        Instance.LocalAppDataPath = () => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        Instance.IgnoreEnvTestDirForTests = false;
+        Settings.ForgetLastGood();
+        Settings.TakeProblem();
+        try { if (Directory.Exists(fakeCwd)) Directory.Delete(fakeCwd, true); } catch { }
+        try { if (Directory.Exists(resolvedRoot)) Directory.Delete(resolvedRoot, true); } catch { }
+    }
+});
 
 // Clean up this test's own temp folder: delete only the files this test made, then the folder if empty (never a recursive delete).
 foreach (var f in new[] { "settings.json", "settings.bad.json", "settings.bad.json.tmp", "settings.json.tmp", "capture-status.json", "capture-status.json.tmp", "startup-entry.txt", "log.txt" }) { try { File.Delete(Path.Combine(dir, f)); } catch { } }

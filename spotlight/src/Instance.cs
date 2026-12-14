@@ -62,18 +62,30 @@ internal static class Instance
     internal static string? TestDirOverride { get; set; }
     internal static bool IgnoreEnvTestDirForTests { get; set; }
 
+    private static string? TryFullDir(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) return null;
+        try
+        {
+            string full = Path.GetFullPath(path);
+            return Path.IsPathFullyQualified(full) ? full : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     internal static string? TryResolveStateDir(string? testNs, string? testDir, string? localAppData)
     {
         if (!string.IsNullOrEmpty(testNs))
         {
             if (!NsPattern.IsMatch(testNs)) return null;
             if (testDir is not null)
-                return !string.IsNullOrWhiteSpace(testDir) && Path.IsPathFullyQualified(testDir) ? testDir : null;
-            if (string.IsNullOrWhiteSpace(localAppData) || !Path.IsPathFullyQualified(localAppData)) return null;
-            return Path.Combine(localAppData, "Spotlight-test-" + testNs);
+                return TryFullDir(testDir);
+            return TryFullDir(localAppData) is { } baseDir ? Path.Combine(baseDir, "Spotlight-test-" + testNs) : null;
         }
-        if (string.IsNullOrWhiteSpace(localAppData) || !Path.IsPathFullyQualified(localAppData)) return null;
-        return Path.Combine(localAppData, "Spotlight");
+        return TryFullDir(localAppData) is { } prodBase ? Path.Combine(prodBase, "Spotlight") : null;
     }
 
     public static string? TryStateDir =>
