@@ -105,11 +105,14 @@ internal sealed class SettingsForm : Form
     private readonly CheckBox _notify = new() { AutoSize = true, Text = "Keep pop-up notifications bright", MaximumSize = new Size(370, 0) };
     private readonly CheckBox _meetings = new() { AutoSize = true, Text = "Do not dim during video meetings", MaximumSize = new Size(370, 0) };
     private readonly CheckBox _hideCapture = new() { AutoSize = true, Text = "Hide the dimming from screen sharing", MaximumSize = new Size(370, 0) };
+    private readonly Label _captureNote = Note(CaptureExclusionText.UnverifiedNote);
     private readonly ThemedTabs _tabs = new() { Size = new Size(420, 412), Margin = new Padding(0, 14, 0, 0) };
     private readonly System.Windows.Forms.Timer _watch = new() { Interval = 250 };
     private readonly System.Windows.Forms.Timer _saveSoon = new() { Interval = 80 };
     private DateTime _fileStamp;
+    private long _viewStampTicks;
     private bool _loading, _capturing, _lastPaused;
+    private CaptureExclusionOutcome _captureOutcome = CaptureExclusionOutcome.Unverified;
     private Settings _view = new();
 
     /// <summary>Opens the settings window, or brings the one that is already open to the front.</summary>
@@ -355,7 +358,7 @@ internal sealed class SettingsForm : Form
 
         p.Controls.Add(Head("Screen sharing", 10));
         p.Controls.Add(_hideCapture);
-        p.Controls.Add(Note("Others on your shared screen see no dimming."));
+        p.Controls.Add(_captureNote);
         return Wrap("Focus", p);
     }
 
@@ -414,13 +417,14 @@ internal sealed class SettingsForm : Form
         BackColor = _c.Back; ForeColor = _c.Text;
         SetTitleBar();
         Walk(this);
+        UpdateCaptureNote();
     }
 
     private void Walk(Control c)
     {
         switch (c)
         {
-            case Label l when l == _status: break; // its color says on, off or paused (set in Reload)
+            case Label l when l == _status || l == _captureNote: break; // their colors report live state (set in Reload/UpdateCaptureNote)
             case Label l:
                 bool muted = l.Tag as string == "muted" || l.ForeColor.ToArgb() == LightC.Muted.ToArgb() || l.ForeColor.ToArgb() == DarkC.Muted.ToArgb();
                 if (muted) l.Tag = "muted";
@@ -446,8 +450,15 @@ internal sealed class SettingsForm : Form
 
     private void Reload()
     {
-        _view = Settings.Load();
-        _fileStamp = Stamp();
+        var view = Settings.Load(out long stampTicks);
+        ApplyLoadedView(view, stampTicks);
+    }
+
+    private void ApplyLoadedView(Settings view, long stampTicks)
+    {
+        _view = view;
+        _viewStampTicks = stampTicks;
+        _fileStamp = _viewStampTicks > 0 ? new DateTime(_viewStampTicks, DateTimeKind.Utc) : Stamp();
         if (_view.QuickBarTheme != _appliedTheme) ApplyTheme(_view.QuickBarTheme == "Dark");
         var now = DateTime.UtcNow;
         bool paused = _view.Enabled && _view.IsPaused(now);
@@ -482,6 +493,8 @@ internal sealed class SettingsForm : Form
             _notify.Checked = _view.LightNotifications;
             _meetings.Checked = _view.SkipMeetingApps;
             _hideCapture.Checked = _view.HideFromCapture;
+            _captureOutcome = ResolveCaptureOutcome();
+            UpdateCaptureNote();
             if (!_apps.Items.Cast<string>().SequenceEqual(_view.NeverDimApps))
             {
                 _apps.Items.Clear();
@@ -496,9 +509,9 @@ internal sealed class SettingsForm : Form
     /// <summary>Applies one change on top of the newest saved settings and tells the tray copy (see Settings.Change).</summary>
     private void Persist(Action<Settings> change)
     {
-        bool saved = Settings.Change(change);
-        Reload();
-        if (!saved && !Instance.IsTest && Settings.TakeProblem() is { } problem)
+        var (view, saved, problem, stampTicks) = Settings.ChangeAndReload(change);
+        ApplyLoadedView(view, stampTicks);
+        if (!saved && !Instance.IsTest && problem is not null)
             MessageBox.Show(this, problem, "Spotlight", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
@@ -516,7 +529,55 @@ internal sealed class SettingsForm : Form
         else { Close(); return; }
         if (_slider.Capture || !Visible) return;
         bool paused = _view.Enabled && _view.IsPaused(DateTime.UtcNow);
-        if (Stamp() != _fileStamp || paused != _lastPaused || Settings.StartsAtSignIn() != _startup.Checked) Reload();
+        if (Stamp() != _fileStamp || paused != _lastPaused || Settings.StartsAtSignIn() != _startup.Checked) { Reload(); return; }
+        var outcome = ResolveCaptureOutcome();
+        if (outcome != _captureOutcome) { _captureOutcome = outcome; UpdateCaptureNote(); }
+    }
+
+    private void UpdateCaptureNote()
+    {
+        var (text, problem) = CaptureExclusionText.DescribeForSettings(_captureOutcome);
+        _captureNote.Text = text;
+        _captureNote.ForeColor = problem ? _c.Bad : _c.Muted;
+    }
+
+    private CaptureExclusionOutcome ResolveCaptureOutcome()
+    {
+        bool trayAlive = false;
+        try { if (Mutex.TryOpenExisting(Instance.MutexName, out var m)) { trayAlive = true; m.Dispose(); } }
+        catch { }
+        bool invalidated = IsCaptureStatusInvalidated();
+        var (snapshot, readError) = CaptureStatusStore.Read(Settings.CaptureStatusPath);
+        return CaptureExclusionEvaluator.ResolveForSettings(
+            !_view.Unavailable,
+            _view.HideFromCapture,
+            _viewStampTicks,
+            snapshot,
+            readError,
+            invalidated,
+            trayAlive,
+            IsTrayProcessAlive);
+    }
+
+    private static bool IsCaptureStatusInvalidated()
+    {
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting(Instance.CaptureStatusStaleEventName, out var e)) return true;
+            using (e) return e.WaitOne(0);
+        }
+        catch { return true; }
+    }
+
+    private static bool IsTrayProcessAlive(int pid, long startTimeUtcTicks)
+    {
+        if (pid <= 0 || pid == Environment.ProcessId || startTimeUtcTicks <= 0) return false;
+        try
+        {
+            using var p = Process.GetProcessById(pid);
+            return !p.HasExited && p.StartTime.ToUniversalTime().Ticks == startTimeUtcTicks;
+        }
+        catch { return false; }
     }
 
     // ---- the area picker -----------------------------------------------------------------------

@@ -106,12 +106,22 @@ internal sealed class Engine : IDisposable
 
     private void ApplyLook()
     {
-        foreach (var o in _overlays) { o.SetColor(Tints.ColorRef(_o.Tint)); o.SetHiddenFromCapture(_o.HideFromCapture); }
+        bool ok = _overlays.Count > 0 || !_o.HideFromCapture;
+        foreach (var o in _overlays)
+        {
+            o.SetColor(Tints.ColorRef(_o.Tint));
+            if (!o.SetHiddenFromCapture(_o.HideFromCapture)) ok = false;
+        }
+        HideFromCaptureApplied = ok;
     }
 
+    /// <summary>True if every overlay window matches the requested screen-sharing exclusion state.</summary>
+    public bool HideFromCaptureApplied { get; private set; } = true;
     /// <summary>True if the window-event hooks could not be set and Spotlight is polling instead (the tray shows a notice once).</summary>
     public bool HooksFailed { get; private set; }
     public event Action? HooksFailedNotice;
+    /// <summary>Raised after monitors change and overlays have been rebuilt and configured.</summary>
+    public event Action? DisplayChanged;
     /// <summary>Raised after the dimming windows were shown or raised, so the quick bar can raise itself above them again.</summary>
     public event Action? Raised;
     /// <summary>A full-screen window is in front (the quick bar hides).</summary>
@@ -301,6 +311,7 @@ internal sealed class Engine : IDisposable
         BuildOverlays();
         Evaluate();
         Render();
+        DisplayChanged?.Invoke();
     }
 
     public void Dispose()

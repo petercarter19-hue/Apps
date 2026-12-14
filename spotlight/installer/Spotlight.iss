@@ -1,6 +1,6 @@
 ; Spotlight installer (Inno Setup 6). Per-user, no admin. Build with tools\build.ps1.
 #define AppName "Spotlight"
-#define AppVersion "1.3.2"
+#define AppVersion "1.3.3"
 #define AppExe "Spotlight.exe"
 
 [Setup]
@@ -46,11 +46,14 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; Spotlight's own settings and log only; the folder goes if that leaves it empty.
+; Spotlight's own settings, status and log only; the folder goes if that leaves it empty.
 Type: files; Name: "{localappdata}\Spotlight\settings.json"
 Type: files; Name: "{localappdata}\Spotlight\log.txt"
 Type: files; Name: "{localappdata}\Spotlight\settings.bad.json"
 Type: files; Name: "{localappdata}\Spotlight\settings.json.tmp"
+Type: files; Name: "{localappdata}\Spotlight\settings.bad.json.tmp"
+Type: files; Name: "{localappdata}\Spotlight\capture-status.json"
+Type: files; Name: "{localappdata}\Spotlight\capture-status.json.tmp"
 Type: dirifempty; Name: "{localappdata}\Spotlight"
 
 [Code]

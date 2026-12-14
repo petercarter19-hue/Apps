@@ -23,7 +23,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly NotifyIcon _tray = new();
     private readonly ContextMenuStrip _menu = new();
     private readonly ToolStripMenuItem _miOn, _miStartup, _miPause, _miFollow;
-    private readonly System.Windows.Forms.Timer _resumeTimer = new(), _clickTimer = new(), _retryTimer = new() { Interval = 2000 };
+    private readonly System.Windows.Forms.Timer _resumeTimer = new(), _clickTimer = new(), _retryTimer = new() { Interval = 2000 }, _statusRetryTimer = new() { Interval = 250 };
     private Icon? _iconOn, _iconOff;
     private readonly QuickBarWindow _bar = new();
     private readonly ToolStripMenuItem _miBar;
@@ -31,20 +31,25 @@ internal sealed class TrayApp : ApplicationContext
     private readonly SynchronizationContext _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
     private RegisteredWaitHandle? _quitWait, _reloadWait;
     private readonly EventWaitHandle _reloadEvent = new(false, EventResetMode.AutoReset, Instance.ReloadEventName);
+    private readonly EventWaitHandle _captureStatusStaleEvent = new(true, EventResetMode.ManualReset, Instance.CaptureStatusStaleEventName);
+    private readonly CaptureExclusionNotice _captureNotice = new();
+    private static readonly long TrayStartTimeUtcTicks = GetSelfStartTimeUtcTicks();
+    private long _settingsStampTicks;
     private bool _hotkeyOk;
 
     public TrayApp(EventWaitHandle quitEvent)
     {
-        _settings = Settings.Load();
+        _settings = Settings.Load(out _settingsStampTicks, out bool startFallback);
         _engine = new Engine(_settings.ToOptions());
         // The file could not be read at start: stay off, and look again every couple of seconds until it can be read.
         _retryTimer.Tick += (_, _) =>
         {
-            var s = Settings.Load();
-            if (s.Unavailable) return;
-            _retryTimer.Stop(); _settings = s; RegisterHotkey(); Apply();
+            var s = Settings.Load(out long stamp, out bool usedFallback);
+            if (s.Unavailable || usedFallback) return;
+            _retryTimer.Stop(); _settings = s; _settingsStampTicks = stamp; RegisterHotkey(); Apply();
         };
-        if (_settings.Unavailable) _retryTimer.Start();
+        if (_settings.Unavailable || startFallback) _retryTimer.Start();
+        _statusRetryTimer.Tick += (_, _) => { _statusRetryTimer.Stop(); SyncCaptureExclusionStatus(); };
 
         _miOn = new ToolStripMenuItem("On", null, (_, _) => ToggleOn());
         _miPause = new ToolStripMenuItem("Pause for 1 hour", null, (_, _) => TogglePause());
@@ -86,6 +91,8 @@ internal sealed class TrayApp : ApplicationContext
         _bar.DimPreview += v => { _settings.DimPercent = v; _engine.Configure(_settings.ToOptions()); };
         _bar.DimCommitted += () => { int v = _settings.DimPercent; Change(s => s.DimPercent = v); };
         _engine.Raised += _bar.RaiseToTop;
+        _engine.DisplayChanged += () => { _bar.RetryCaptureExclusion(); SyncCaptureExclusionStatus(); };
+        _bar.CaptureExclusionChanged += SyncCaptureExclusionStatus;
         _hotkeyWindow.Pressed += ToggleOn;
         _resumeTimer.Tick += (_, _) => { _resumeTimer.Stop(); Reload(); };
         RegisterHotkey();
@@ -133,13 +140,24 @@ internal sealed class TrayApp : ApplicationContext
         catch (Exception ex) { Log.Write(ex); }
     }
 
+    private static long GetSelfStartTimeUtcTicks()
+    {
+        try { using var p = Process.GetCurrentProcess(); return p.StartTime.ToUniversalTime().Ticks; }
+        catch { return DateTime.UtcNow.Ticks; }
+    }
+
     /// <summary>The settings window saved a change: read settings.json again and apply what differs.</summary>
     private void Reload()
     {
         var old = _settings;
-        var fresh = Settings.Load();
-        if (fresh.Unavailable) return; // cannot read it right now: keep what is running
+        var fresh = Settings.Load(out long stamp, out bool usedFallback);
+        if (fresh.Unavailable || usedFallback || stamp != Settings.FileStampTicks())
+        {
+            if (!_retryTimer.Enabled) _retryTimer.Start();
+            if (fresh.Unavailable) return; // cannot read it right now: keep what is running
+        }
         _settings = fresh;
+        _settingsStampTicks = stamp;
         if (_settings.Hotkey != old.Hotkey) RegisterHotkey();
         Apply();
     }
@@ -157,13 +175,42 @@ internal sealed class TrayApp : ApplicationContext
             _resumeTimer.Start();
         }
         RefreshMenu();
+        SyncCaptureExclusionStatus();
+    }
+
+    private void SyncCaptureExclusionStatus()
+    {
+        bool notify = _captureNotice.Update(!_settings.Unavailable, _settings.HideFromCapture, _engine.HideFromCaptureApplied, _bar.HideFromCaptureApplied);
+        var outcome = _captureNotice.Outcome;
+        bool published = CaptureStatusStore.Publish(
+            Settings.CaptureStatusPath,
+            new CaptureStatusSnapshot(Environment.ProcessId, TrayStartTimeUtcTicks, _settingsStampTicks, _settings.HideFromCapture, outcome),
+            () => _captureStatusStaleEvent.Set(),
+            () => _captureStatusStaleEvent.Reset());
+
+        if (published)
+        {
+            _statusRetryTimer.Stop();
+        }
+        else
+        {
+            Log.WriteOnce(new IOException("Could not write capture-status.json; screen-sharing status marked unverified until retry succeeds."));
+            if (!_statusRetryTimer.Enabled) _statusRetryTimer.Start();
+        }
+
+        if (notify && CaptureExclusionText.BalloonForOutcome(outcome) is { } message)
+        {
+            Log.WriteOnce(new InvalidOperationException($"SetWindowDisplayAffinity failed ({outcome})."));
+            if (!Instance.IsTest)
+                _tray.ShowBalloonTip(8000, "Spotlight", message, ToolTipIcon.None);
+        }
     }
 
     /// <summary>Saves one change on top of the newest settings.json (never over a change the settings window just made).</summary>
     private void Change(Action<Settings> change)
     {
-        var (fresh, saved) = Settings.Edit(change); // read, change and save as one step (no other copy can slip an edit in between)
-        if (!fresh.Unavailable) _settings = fresh;
+        var (fresh, saved, stamp) = Settings.EditWithStamp(change); // read, change and save as one step (no other copy can slip an edit in between)
+        if (!fresh.Unavailable) { _settings = fresh; _settingsStampTicks = stamp; }
         Apply();
         if (!saved && Settings.TakeProblem() is { } problem && !Instance.IsTest) _tray.ShowBalloonTip(8000, "Spotlight", problem, ToolTipIcon.None);
     }
@@ -239,6 +286,11 @@ internal sealed class TrayApp : ApplicationContext
         _quitWait?.Unregister(null);
         _reloadWait?.Unregister(null);
         _reloadEvent.Dispose();
+        _statusRetryTimer.Stop();
+        _statusRetryTimer.Dispose();
+        _captureStatusStaleEvent.Set();
+        _captureStatusStaleEvent.Dispose();
+        CaptureStatusStore.TryDelete(Settings.CaptureStatusPath);
         _resumeTimer.Dispose();
         _clickTimer.Dispose();
         _bar.Dispose();

@@ -13,6 +13,7 @@ internal sealed class OverlayWindow : NativeWindow, IDisposable
     private byte _alpha = 255;
     private IReadOnlyList<MonitorHole> _holes = Array.Empty<MonitorHole>();
     private bool _regionSet;
+    private readonly CaptureExclusionTarget _capture = new();
 
     public OverlayWindow(Box bounds)
     {
@@ -28,6 +29,8 @@ internal sealed class OverlayWindow : NativeWindow, IDisposable
     }
 
     public bool Shown => _shown;
+    public bool HiddenFromCapture => _capture.Applied;
+    public bool HideFromCaptureApplied => _capture.Matches;
 
     /// <summary>The color of the dimming (GDI color value).</summary>
     public void SetColor(int colorRef)
@@ -40,8 +43,9 @@ internal sealed class OverlayWindow : NativeWindow, IDisposable
         Native.InvalidateRect(Handle, IntPtr.Zero, true);
     }
 
-    /// <summary>True = the dimming is left out of screen sharing and recordings (people watching your screen see no dimming).</summary>
-    public void SetHiddenFromCapture(bool hidden) => Native.SetWindowDisplayAffinity(Handle, hidden ? 0x11u : 0u);
+    /// <summary>True = the dimming is left out of screen sharing and recordings (people watching your screen see no dimming). Returns whether Windows applied it.</summary>
+    public bool SetHiddenFromCapture(bool hidden) =>
+        _capture.Apply(hidden, h => Handle != IntPtr.Zero && Native.SetWindowDisplayAffinity(Handle, h ? 0x11u : 0u));
 
     public void SetAlpha(byte alpha)
     {

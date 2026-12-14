@@ -48,8 +48,12 @@ internal static class Instance
     /// <summary>Held by the area-picker sheet for as long as it is on screen, so the installer can tell it is still running.</summary>
     public static string PickerMutexName => "Spotlight.Picker.v1" + Suffix;
     public static string SettingsLockName => "Spotlight.SettingsFile.v1" + Suffix;
+    /// <summary>Held briefly while backing up a damaged settings.json to settings.bad.json via settings.bad.json.tmp.</summary>
+    public static string BackupLockName => "Spotlight.SettingsBadLock.v1" + Suffix;
     /// <summary>Set by the settings window after it saves, so the tray copy re-reads settings.json at once.</summary>
     public static string ReloadEventName => "Spotlight.Reload.v1" + Suffix;
+    /// <summary>Signaled by the tray copy while capture-status.json is being published or could not be updated.</summary>
+    public static string CaptureStatusStaleEventName => "Spotlight.CaptureStatusStale.v1" + Suffix;
     public static string SettingsTitle => TestNs == null ? "Spotlight settings" : $"Spotlight settings [{TestNs}]";
     public static string TrayTitle => TestNs == null ? "Spotlight tray" : $"Spotlight tray [{TestNs}]";
     public static string EntryName => TestNs == null ? "Spotlight" : "Spotlight-test-" + TestNs;

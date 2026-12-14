@@ -13,7 +13,7 @@ namespace Spotlight;
 internal sealed class QuickBarWindow : NativeWindow, IDisposable
 {
     // ---- what the bar asks for (the tray copy does it) ----
-    public event Action? ToggleRequested, PauseRequested, SettingsRequested, HideRequested, PickAreaRequested, FollowRequested, DimCommitted;
+    public event Action? ToggleRequested, PauseRequested, SettingsRequested, HideRequested, PickAreaRequested, FollowRequested, DimCommitted, CaptureExclusionChanged;
     public event Action<int>? DimPreview;
     public event Action<string>? TintChosen;
     public event Action<int, int>? Moved;
@@ -61,7 +61,7 @@ internal sealed class QuickBarWindow : NativeWindow, IDisposable
     private readonly System.Windows.Forms.Timer _fullScreenWatch = new() { Interval = 600 };
     private readonly Dictionary<string, Bitmap> _shadowCache = new();
     private string _iconFont = "Segoe MDL2 Assets";
-    private bool _hideFromCapture;
+    private readonly QuickBarCaptureState _capture = new();
     private Box _winRect;        // the control window: just the pill (and the open panel)
     private Box _shadowRect;     // the picture window behind it that holds the soft shadow (click-through)
     private readonly ShadowWindow _shadow = new();
@@ -96,6 +96,9 @@ internal sealed class QuickBarWindow : NativeWindow, IDisposable
     /// <summary>Where the pill is on the screen right now (the settings window opens beneath it).</summary>
     public Box PillBox => _pill;
 
+    /// <summary>True only when both the quick bar and its shadow match the requested screen-sharing exclusion.</summary>
+    public bool HideFromCaptureApplied => _capture.IsApplied;
+
     // ---- told by the tray copy ----
 
     /// <summary>The settings and state changed (or the bar was asked to show or hide). Redraws.</summary>
@@ -105,11 +108,8 @@ internal sealed class QuickBarWindow : NativeWindow, IDisposable
         _enabled = s.Enabled; _paused = paused; _tint = s.Tint; _areaMode = s.AreaMode;
         if (!_sliding) _dim = s.DimPercent;
         _wanted = s.QuickBar;
-        if (s.HideFromCapture != _hideFromCapture)
-        {
-            _hideFromCapture = s.HideFromCapture; // people watching a shared screen or a recording see no pill either
-            Native.SetWindowDisplayAffinity(Handle, _hideFromCapture ? 0x11u : 0u); Native.SetWindowDisplayAffinity(_shadow.Handle, _hideFromCapture ? 0x11u : 0u);
-        }
+        bool wasApplied = _capture.IsApplied;
+        bool nowApplied = ApplyCapture(s.HideFromCapture);
         if (!_dragging)
         {
             if (s.QuickBarX is { } x && s.QuickBarY is { } y) _pill = new Box(x, y, x + 1, y + 1);
@@ -117,6 +117,7 @@ internal sealed class QuickBarWindow : NativeWindow, IDisposable
             Relocate(initial: true);
         }
         Redraw();
+        if (wasApplied != nowApplied) CaptureExclusionChanged?.Invoke();
     }
 
     public void SetFullScreenFront(bool on) { if (_hiddenForFullScreen == on) return; _hiddenForFullScreen = on; Redraw(); }
@@ -147,7 +148,31 @@ internal sealed class QuickBarWindow : NativeWindow, IDisposable
         }
     }
 
-    private void OnDisplayChanged(object? s, EventArgs e) { try { Relocate(initial: false); Redraw(); } catch { } }
+    private void OnDisplayChanged(object? s, EventArgs e)
+    {
+        try
+        {
+            Relocate(initial: false);
+            Redraw();
+            RetryCaptureExclusion();
+        }
+        catch { }
+    }
+
+    private bool ApplyCapture(bool desired) =>
+        _capture.Apply(
+            desired,
+            h => Handle != IntPtr.Zero && Native.SetWindowDisplayAffinity(Handle, h ? 0x11u : 0u),
+            h => _shadow.Handle != IntPtr.Zero && Native.SetWindowDisplayAffinity(_shadow.Handle, h ? 0x11u : 0u));
+
+    /// <summary>Retries screen-sharing exclusion on any bar or shadow window that does not match the requested state yet.</summary>
+    public bool RetryCaptureExclusion()
+    {
+        if (_capture.IsApplied) return true;
+        bool ok = ApplyCapture(_capture.Desired);
+        if (ok) CaptureExclusionChanged?.Invoke();
+        return ok;
+    }
 
     // ---- where it is ----
 
@@ -217,6 +242,7 @@ internal sealed class QuickBarWindow : NativeWindow, IDisposable
                 Native.SetWindowPos(_shadow.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
                 Native.SetWindowPos(Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | Native.SWP_SHOWWINDOW);
                 _shownNow = true;
+                if (!_capture.IsApplied) RetryCaptureExclusion();
             }
         }
         if (_open && !_outside.Enabled) _outside.Start();

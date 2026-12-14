@@ -744,9 +744,419 @@ Test("a repeating error is logged once, a different one is logged too", () =>
     int lines = File.ReadAllLines(logFile).Count(l => l.Contains("tick failed") && l.Contains("InvalidOperationException"));
     Eq(lines, 1, "log lines for the repeated error");
 });
+Test("damaged settings backup failure: unwritable backup location preserves original and reports truthfully", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var badPath = Path.Combine(dir, "settings.bad.json");
+    var logFile = Path.Combine(dir, "log.txt");
+    try { File.Delete(badPath); } catch { }
+    try { if (Directory.Exists(badPath)) Directory.Delete(badPath, true); } catch { }
+    Directory.CreateDirectory(badPath); // makes File.Copy(..., badPath, true) fail as an unwritable backup target
+    try
+    {
+        const string damaged = "{\"DimPercent\":70,\"Area\":\"oops\"}";
+        File.WriteAllText(settingsFile, damaged);
+        try { File.Delete(logFile); } catch { }
+        Settings.TakeProblem();
+
+        var loaded = Settings.Load();
+        Eq(loaded.DimPercent, 70, "readable fields still loaded");
+        var loadProblem = Settings.TakeProblem();
+        Expect(loadProblem is not null && !loadProblem.Contains("was saved", StringComparison.OrdinalIgnoreCase),
+            $"Load problem must not claim backup was saved: {loadProblem}");
+        var logText = File.Exists(logFile) ? File.ReadAllText(logFile) : "";
+        Expect(!logText.Contains("saved settings.bad.json", StringComparison.OrdinalIgnoreCase),
+            "log must not claim settings.bad.json was saved when backup failed");
+
+        bool ran = false;
+        var (_, saved) = Settings.Edit(s => { ran = true; s.DimPercent = 85; });
+        Expect(!saved && !ran, "Edit must refuse to overwrite damaged settings when backup fails");
+        Eq(File.ReadAllText(settingsFile), damaged, "original damaged settings.json preserved");
+        var editProblem = Settings.TakeProblem();
+        Expect(editProblem is not null && !editProblem.Contains("was saved", StringComparison.OrdinalIgnoreCase),
+            $"Edit problem must report truthful backup failure: {editProblem}");
+    }
+    finally
+    {
+        try { if (Directory.Exists(badPath)) Directory.Delete(badPath, true); } catch { }
+        Settings.TakeProblem();
+    }
+});
+Test("damaged settings backup failure: locked prior backup preserves original and recovers on retry", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var badPath = Path.Combine(dir, "settings.bad.json");
+    try { File.Delete(badPath); } catch { }
+    const string priorBackup = "{\"DimPercent\":11}";
+    const string damaged = "{\"DimPercent\":75,\"SoftEdge\":\"oops\"}";
+    File.WriteAllText(badPath, priorBackup);
+    File.WriteAllText(settingsFile, damaged);
+    Settings.TakeProblem();
+
+    using (var lockStream = new FileStream(badPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var loaded = Settings.Load();
+        Eq(loaded.DimPercent, 75, "readable fields still loaded while backup locked");
+        var loadProblem = Settings.TakeProblem();
+        Expect(loadProblem is not null && !loadProblem.Contains("was saved", StringComparison.OrdinalIgnoreCase),
+            $"Load problem must not claim locked backup was saved: {loadProblem}");
+
+        bool ran = false;
+        var (_, savedWhileLocked) = Settings.Edit(s => { ran = true; s.DimPercent = 88; });
+        Expect(!savedWhileLocked && !ran, "Edit refused while prior backup is locked");
+        Eq(File.ReadAllText(settingsFile), damaged, "damaged settings.json preserved while locked");
+        Expect(Settings.TakeProblem() is not null, "Edit surfaces truthful backup failure");
+    }
+    Eq(File.ReadAllText(badPath), priorBackup, "prior backup untouched while locked");
+
+    // Retry once unlocked: backup succeeds, damaged original is saved to settings.bad.json, and edit succeeds.
+    var (retried, savedAfterUnlock) = Settings.Edit(s => s.DimPercent = 88);
+    Expect(savedAfterUnlock && retried.DimPercent == 88, "retry Edit succeeds after unlock");
+    Eq(File.ReadAllText(badPath), damaged, "damaged original backed up on retry");
+    Eq(Settings.Load().DimPercent, 88, "repaired settings saved on retry");
+    Settings.TakeProblem();
+});
+Test("failed Change preserves refused-edit message across Reload and does not signal tray reload; failed Load stamp never pairs stale cache with newer file", () =>
+{
+    var settingsFile = Path.Combine(dir, "settings.json");
+    var badPath = Path.Combine(dir, "settings.bad.json");
+    var badTmp = badPath + ".tmp";
+    var statusPath = Settings.CaptureStatusPath;
+    Settings.ForgetLastGood();
+    Settings.TakeProblem();
+
+    // B1: Settings.Change fails when damaged settings cannot be backed up -> ReloadEventName is NOT signaled,
+    // and capturing TakeProblem() before Load() preserves the refused-edit message even if backup unlocks before Load().
+    const string damaged = "{\"DimPercent\":77,\"SoftEdge\":\"oops\"}";
+    File.WriteAllText(settingsFile, damaged);
+    File.WriteAllText(badPath, "{\"DimPercent\":12}");
+    using var reloadEvt = new EventWaitHandle(false, EventResetMode.AutoReset, Instance.ReloadEventName);
+    reloadEvt.Reset();
+
+    using (var lockBad = new FileStream(badPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var (_, saved, problem, _) = Settings.ChangeAndReload(s => s.DimPercent = 90);
+        Expect(!saved, "ChangeAndReload returns false when backup is locked");
+        Expect(!reloadEvt.WaitOne(0), "failed Settings.Change must not signal ReloadEventName");
+        Expect(problem is not null && problem.Contains("did not save this change", StringComparison.OrdinalIgnoreCase),
+            $"ChangeAndReload reports refused edit: {problem}");
+        Expect(Settings.TakeProblem() is null, "ChangeAndReload leaves no stale Load problem behind");
+    }
+    Expect(!File.Exists(badTmp), "failed backup leaves no settings.bad.json.tmp");
+
+    // B1 (unlock-between-Change-and-Load race): refuse edit while locked, then even if unlocked before Load(),
+    // ChangeAndReload still reports the refused edit and never claims backup success for the dropped edit.
+    File.WriteAllText(settingsFile, damaged);
+    File.WriteAllText(badPath, "{\"DimPercent\":12}");
+    using (var lockStream = new FileStream(badPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        bool saved = Settings.Change(s => s.DimPercent = 91);
+        Expect(!saved, "Change fails while locked");
+        Expect(!reloadEvt.WaitOne(0), "failed Change does not signal ReloadEventName");
+    }
+    // Now badPath is unlocked before Reload runs (mirroring Persist capturing TakeProblem before Reload):
+    string? capturedEditProblem = Settings.TakeProblem();
+    Settings.Load(out _);
+    Settings.TakeProblem(); // discard reload's Load-only notice
+    Expect(capturedEditProblem is not null && capturedEditProblem.Contains("did not save this change", StringComparison.OrdinalIgnoreCase),
+        $"refused edit message preserved even after unlock before Reload: {capturedEditProblem}");
+
+    // B4: concurrent Settings.Load() on damaged settings + unwritable backup leaves no .tmp.
+    File.WriteAllText(settingsFile, damaged);
+    var tA = Task.Run(() => { for (int i = 0; i < 15; i++) Settings.Load(); });
+    var tB = Task.Run(() => { for (int i = 0; i < 15; i++) Settings.Load(); });
+    Task.WaitAll(tA, tB);
+    Eq(File.ReadAllText(badPath), damaged, "concurrent damaged Loads preserve valid backup");
+    Expect(!File.Exists(badTmp), "concurrent backup leaves no settings.bad.json.tmp");
+    File.Delete(badPath);
+    Directory.CreateDirectory(badPath);
+    try
+    {
+        Settings.Load();
+        Expect(!File.Exists(badTmp), "unwritable backup target leaves no settings.bad.json.tmp");
+    }
+    finally
+    {
+        try { if (Directory.Exists(badPath)) Directory.Delete(badPath, true); } catch { }
+        Settings.TakeProblem();
+    }
+
+    // B3: Process B (TrayApp) cached T1 -> another process (SettingsForm) writes T2 -> T2 locked -> Load(out stamp, out usedFallback)
+    // falls back to Process B's T1 cache and MUST return T1 stamp (never T2).
+    var (_, ok1, t1) = Settings.EditWithStamp(s => { s.DimPercent = 40; s.HideFromCapture = false; });
+    Expect(ok1 && t1 > 0, "T1 saved");
+    var loadedT1 = Settings.Load(out long readT1, out bool fb1);
+    Eq(readT1, t1, "T1 load returns T1 stamp");
+    Expect(!fb1, "T1 load did not fall back");
+
+    File.WriteAllText(settingsFile, "{\"DimPercent\":40,\"HideFromCapture\":true}");
+    long t2 = t1 + 10_000_000; // simulate a separate process writing T2 (strictly newer than T1)
+    File.SetLastWriteTimeUtc(settingsFile, new DateTime(t2, DateTimeKind.Utc));
+
+    using (var lockSettings = new FileStream(settingsFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var fallback = Settings.Load(out long fallbackStamp, out bool usedFallback);
+        Expect(usedFallback && !fallback.HideFromCapture, "locked T2 falls back to cached T1 settings");
+        Eq(fallbackStamp, t1, "stale _lastGoodJson fallback must return T1 stamp, never T2");
+    }
+    var afterUnlock = Settings.Load(out long readT2, out bool fbAfter);
+    Expect(!fbAfter && afterUnlock.HideFromCapture && readT2 == t2, "once unlocked, Load returns T2 settings and T2 stamp");
+
+    // B2 (.tmp cleanup on failed Write): locked capture-status.json leaves no capture-status.json.tmp behind.
+    CaptureStatusStore.Write(statusPath, new CaptureStatusSnapshot(4242, 987654321L, t2, true, CaptureExclusionOutcome.ConfirmedOn));
+    using (var lockStatus = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        bool wrote = CaptureStatusStore.Write(statusPath, new CaptureStatusSnapshot(4242, 987654321L, t2, true, CaptureExclusionOutcome.FailedOn));
+        Expect(!wrote, "Write returns false when capture-status.json is locked");
+        Expect(!File.Exists(statusPath + ".tmp"), "failed CaptureStatusStore.Write cleans up .tmp");
+    }
+    CaptureStatusStore.TryDelete(statusPath);
+    Settings.TakeProblem();
+});
+Test("screen-sharing exclusion: overlay rejection cannot appear applied and recovers on retry", () =>
+{
+    var overlay = new CaptureExclusionTarget();
+    Expect(!overlay.Applied && overlay.Matches, "starts unexcluded and matching");
+    Expect(!overlay.Apply(true, _ => false), "rejection returns false");
+    Expect(!overlay.Applied && !overlay.Matches && overlay.Desired, "rejected overlay stays unapplied");
+    Expect(!overlay.Retry(_ => false), "repeated rejection stays unapplied");
+    Expect(overlay.Retry(_ => true), "retry after display change succeeds");
+    Expect(overlay.Applied && overlay.Matches, "applied once accepted");
+    Expect(!overlay.Apply(false, _ => false), "unapply rejection returns false");
+    Expect(overlay.Applied && !overlay.Matches, "still excluded until Windows accepts clearing");
+    Expect(overlay.Retry(_ => true) && !overlay.Applied && overlay.Matches, "retry clears exclusion");
+});
+Test("screen-sharing exclusion: quick bar and shadow track each window independently until both succeed", () =>
+{
+    // Case 1: bar rejected, shadow accepted -> not applied until bar succeeds on retry
+    var qb1 = new QuickBarCaptureState();
+    int shadowCalls1 = 0;
+    Expect(!qb1.Apply(true, _ => false, _ => { shadowCalls1++; return true; }), "bar rejection fails overall apply");
+    Expect(!qb1.IsApplied && !qb1.IsExcluded && !qb1.Bar.Applied && qb1.Shadow.Applied, "bar unapplied, shadow applied, overall not applied");
+    Expect(qb1.Retry(_ => true, _ => { shadowCalls1++; return true; }), "retry succeeds once bar accepts");
+    Expect(qb1.IsApplied && qb1.IsExcluded, "overall applied only after both succeed");
+    Eq(shadowCalls1, 1, "already-excluded shadow not re-invoked needlessly");
+
+    // Case 2: bar accepted, shadow rejected -> not applied until shadow succeeds on retry
+    var qb2 = new QuickBarCaptureState();
+    Expect(!qb2.Apply(true, _ => true, _ => false), "shadow rejection fails overall apply");
+    Expect(!qb2.IsApplied && !qb2.IsExcluded && qb2.Bar.Applied && !qb2.Shadow.Applied, "shadow unapplied, overall not applied");
+    Expect(qb2.Retry(_ => true, _ => true) && qb2.IsApplied && qb2.IsExcluded, "retry succeeds once shadow accepts");
+
+    // Case 3: both rejected, then both succeed; partial apply turned off cleanly clears applied side
+    var qb3 = new QuickBarCaptureState();
+    Expect(!qb3.Apply(true, _ => false, _ => false) && !qb3.IsApplied && !qb3.IsExcluded, "both rejected");
+    Expect(qb3.Retry(_ => true, _ => true) && qb3.IsApplied && qb3.IsExcluded, "both succeed on retry");
+    Expect(!qb3.Apply(false, _ => true, _ => false) && !qb3.IsApplied, "partial unapply tracks shadow failure");
+    Expect(qb3.Retry(_ => false, _ => true) && qb3.IsApplied && !qb3.IsExcluded, "retry clears remaining shadow");
+});
+Test("screen-sharing exclusion: simulates rejection for each overlay, bar, and shadow, surfaces failure, and retries after display change", () =>
+{
+    foreach (var rejectTarget in new[] { "overlay0", "overlay1", "bar", "shadow" })
+    {
+        var overlays = new[] { new CaptureExclusionTarget(), new CaptureExclusionTarget() };
+        var bar = new QuickBarCaptureState();
+        var notice = new CaptureExclusionNotice();
+
+        bool overlaysOk = overlays[0].Apply(true, _ => rejectTarget != "overlay0")
+            & overlays[1].Apply(true, _ => rejectTarget != "overlay1");
+        bool barOk = bar.Apply(true, _ => rejectTarget != "bar", _ => rejectTarget != "shadow");
+
+        Expect(!overlaysOk || !barOk, $"{rejectTarget}: overall apply rejected");
+        Expect(notice.Update(true, true, overlaysOk, barOk), $"{rejectTarget}: failure surfaced on first rejection");
+        Eq(notice.Outcome, CaptureExclusionOutcome.FailedOn, $"{rejectTarget}: outcome is FailedOn");
+        Expect(CaptureExclusionText.BalloonForOutcome(notice.Outcome) is not null, $"{rejectTarget}: balloon text provided");
+        var (blockedNote, isProblem) = CaptureExclusionText.DescribeForSettings(notice.Outcome);
+        Expect(isProblem && !blockedNote.Contains("see no dimming", StringComparison.OrdinalIgnoreCase),
+            $"{rejectTarget}: settings note warns instead of promising no dimming");
+        Expect(!notice.Update(true, true, overlaysOk, barOk), $"{rejectTarget}: no duplicate notification while still FailedOn");
+
+        // Display change retries all targets and succeeds.
+        bool overlaysRetryOk = overlays[0].Retry(_ => true) & overlays[1].Retry(_ => true);
+        bool barRetryOk = bar.Retry(_ => true, _ => true);
+        Expect(overlaysRetryOk && barRetryOk, $"{rejectTarget}: display-change retry succeeds");
+        Expect(!notice.Update(true, true, overlaysRetryOk, barRetryOk), $"{rejectTarget}: recovery does not trigger error balloon");
+        Eq(notice.Outcome, CaptureExclusionOutcome.ConfirmedOn, $"{rejectTarget}: outcome is ConfirmedOn after recovery");
+        var (okNote, okProblem) = CaptureExclusionText.DescribeForSettings(notice.Outcome);
+        Expect(!okProblem && okNote == CaptureExclusionText.ConfirmedOnNote, $"{rejectTarget}: settings note confirms no dimming only once confirmed on");
+
+        // Rejecting turning Off (FailedOff) must also surface instead of being suppressed.
+        bool offOverlaysOk = overlays[0].Apply(false, _ => rejectTarget != "overlay0")
+            & overlays[1].Apply(false, _ => rejectTarget != "overlay1");
+        bool offBarOk = bar.Apply(false, _ => rejectTarget != "bar", _ => rejectTarget != "shadow");
+        Expect(!offOverlaysOk || !offBarOk, $"{rejectTarget}: rejected Off detected");
+        Expect(notice.Update(true, false, offOverlaysOk, offBarOk), $"{rejectTarget}: FailedOff surfaced");
+        Eq(notice.Outcome, CaptureExclusionOutcome.FailedOff, $"{rejectTarget}: outcome is FailedOff");
+        Expect(CaptureExclusionText.BalloonForOutcome(notice.Outcome) == CaptureExclusionText.FailedOffBalloon, $"{rejectTarget}: FailedOff balloon distinct");
+        var (offFailNote, offFailProblem) = CaptureExclusionText.DescribeForSettings(notice.Outcome);
+        Expect(offFailProblem && !offFailNote.Contains("see no dimming", StringComparison.OrdinalIgnoreCase), $"{rejectTarget}: FailedOff settings note warns");
+        Expect(!notice.Update(true, false, offOverlaysOk, offBarOk), $"{rejectTarget}: no duplicate FailedOff notification");
+
+        // Retry Off succeeds -> ConfirmedOff (no success claim).
+        bool offRetryOverlays = overlays[0].Retry(_ => true) & overlays[1].Retry(_ => true);
+        bool offRetryBar = bar.Retry(_ => true, _ => true);
+        Expect(offRetryOverlays && offRetryBar, $"{rejectTarget}: retry Off succeeds");
+        Expect(!notice.Update(true, false, offRetryOverlays, offRetryBar), $"{rejectTarget}: ConfirmedOff does not notify error");
+        Eq(notice.Outcome, CaptureExclusionOutcome.ConfirmedOff, $"{rejectTarget}: outcome is ConfirmedOff");
+        var (offOkNote, offOkProblem) = CaptureExclusionText.DescribeForSettings(notice.Outcome);
+        Expect(!offOkProblem && !offOkNote.Contains("see no dimming", StringComparison.OrdinalIgnoreCase),
+            $"{rejectTarget}: ConfirmedOff never claims no dimming");
+
+        // A later display change that rejects On again surfaces the new failure.
+        var rebuiltOverlay = new CaptureExclusionTarget();
+        bool secondFail = rebuiltOverlay.Apply(true, _ => false);
+        Expect(!secondFail && notice.Update(true, true, false, true), $"{rejectTarget}: new failure after prior success is surfaced");
+        Eq(notice.Outcome, CaptureExclusionOutcome.FailedOn, $"{rejectTarget}: new failure outcome is FailedOn");
+    }
+});
+Test("screen-sharing exclusion: handles off, pending, failed-off, stale, missing/unreadable status, unverified states, and recovery without false success claims", () =>
+{
+    var statusPath = Settings.CaptureStatusPath;
+    CaptureStatusStore.TryDelete(statusPath);
+    const long startTicks = 987654321L;
+    Func<int, long, bool> alivePid = (pid, ticks) => pid == 4242 && ticks == startTicks;
+
+    // 1. Default Off with confirmed status never claims "see no dimming".
+    var offConfirmed = CaptureExclusionEvaluator.ResolveForSettings(
+        settingsAvailable: true, requested: false, settingsStampTicks: 100,
+        snapshot: new CaptureStatusSnapshot(4242, startTicks, 100, false, CaptureExclusionOutcome.ConfirmedOff),
+        statusReadError: false, statusInvalidated: false, trayAlive: true, isProcessAlive: alivePid);
+    Eq(offConfirmed, CaptureExclusionOutcome.ConfirmedOff, "confirmed off resolved");
+    var (offText, offProb) = CaptureExclusionText.DescribeForSettings(offConfirmed);
+    Expect(!offProb && !offText.Contains("see no dimming", StringComparison.OrdinalIgnoreCase), "off text has no success claim");
+
+    // 2. Missing, unreadable/locked, or corrupt status is Unverified (never treated as success).
+    var (missingSnap, missingErr) = CaptureStatusStore.Read(statusPath);
+    Expect(missingSnap is null && !missingErr, "missing status file returns null");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, false, 100, missingSnap, missingErr, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "missing status when Off -> Unverified");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, missingSnap, missingErr, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "missing status when On -> Unverified");
+
+    File.WriteAllText(statusPath, "{not-valid-json");
+    var (corruptSnap, corruptErr) = CaptureStatusStore.Read(statusPath);
+    Expect(corruptSnap is null && corruptErr, "corrupt status file reports read error");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, corruptSnap, corruptErr, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "corrupt status -> Unverified");
+
+    File.WriteAllText(statusPath, "{\"TrayPid\":4242,\"TrayStartTimeUtcTicks\":987654321,\"SettingsStampTicks\":100,\"Requested\":true,\"Outcome\":99}");
+    var (badEnumSnap, badEnumErr) = CaptureStatusStore.Read(statusPath);
+    Expect(badEnumSnap is null && badEnumErr, "unknown outcome enum rejected");
+
+    CaptureStatusStore.Write(statusPath, new CaptureStatusSnapshot(4242, startTicks, 100, true, CaptureExclusionOutcome.ConfirmedOn));
+    using (var locked = new FileStream(statusPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+    {
+        var (lockedSnap, lockedErr) = CaptureStatusStore.Read(statusPath);
+        Expect(lockedSnap is null && lockedErr, "locked status file reports read error");
+        Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, lockedSnap, lockedErr, false, true, alivePid),
+            CaptureExclusionOutcome.Unverified, "locked status -> Unverified");
+    }
+
+    // 3. Dead tray, dead/recycled PID, invalidated status, unavailable settings, bad stamp, or mismatched snapshot -> Unverified.
+    var validOnSnap = new CaptureStatusSnapshot(4242, startTicks, 100, true, CaptureExclusionOutcome.ConfirmedOn);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, validOnSnap, false, statusInvalidated: true, trayAlive: true, alivePid),
+        CaptureExclusionOutcome.Unverified, "invalidated status -> Unverified even with old ConfirmedOn on disk");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, validOnSnap, false, false, trayAlive: false, alivePid),
+        CaptureExclusionOutcome.Unverified, "tray not alive -> Unverified");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, new CaptureStatusSnapshot(9999, startTicks, 100, true, CaptureExclusionOutcome.ConfirmedOn), false, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "dead tray PID -> Unverified");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, new CaptureStatusSnapshot(4242, 111111111L, 100, true, CaptureExclusionOutcome.ConfirmedOn), false, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "recycled PID with wrong start time -> Unverified");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(false, true, 100, validOnSnap, false, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "unavailable settings -> Unverified");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 0, validOnSnap, false, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "missing settings stamp -> Unverified");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 100, new CaptureStatusSnapshot(4242, startTicks, 100, true, CaptureExclusionOutcome.ConfirmedOff), false, false, true, alivePid),
+        CaptureExclusionOutcome.Unverified, "mismatched outcome/request -> Unverified");
+    var (unvText, unvProb) = CaptureExclusionText.DescribeForSettings(CaptureExclusionOutcome.Unverified);
+    Expect(unvProb && !unvText.Contains("see no dimming", StringComparison.OrdinalIgnoreCase), "Unverified is flagged and never claims success");
+
+    // 4. Stale / Pending states never claim success until matching request stamp is confirmed.
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 200, new CaptureStatusSnapshot(4242, startTicks, 100, false, CaptureExclusionOutcome.ConfirmedOff), false, false, true, alivePid),
+        CaptureExclusionOutcome.Pending, "old Off status while On requested -> Pending");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 200, new CaptureStatusSnapshot(4242, startTicks, 100, true, CaptureExclusionOutcome.ConfirmedOn), false, false, true, alivePid),
+        CaptureExclusionOutcome.Pending, "stale stamp even with same bool -> Pending");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, 200, new CaptureStatusSnapshot(4242, startTicks, 200, true, CaptureExclusionOutcome.Pending), false, false, true, alivePid),
+        CaptureExclusionOutcome.Pending, "explicit Pending -> Pending");
+    var (pendText, pendProb) = CaptureExclusionText.DescribeForSettings(CaptureExclusionOutcome.Pending);
+    Expect(!pendProb && !pendText.Contains("see no dimming", StringComparison.OrdinalIgnoreCase), "Pending never claims success");
+
+    // 5. End-to-end synthetic settings + status file lifecycle + readable-but-write-locked status during display rebuild (Astra batch3 S1 & B2).
+    var (_, s1, t1) = Settings.EditWithStamp(s => s.HideFromCapture = false);
+    Expect(s1 && t1 > 0, "initial settings saved with positive stamp");
+    using var staleEvent = new EventWaitHandle(true, EventResetMode.ManualReset, Instance.CaptureStatusStaleEventName);
+    Expect(CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t1, false, CaptureExclusionOutcome.ConfirmedOff), () => staleEvent.Set(), () => staleEvent.Reset()), "initial publish succeeds");
+    Expect(!staleEvent.WaitOne(0), "stale signal cleared after publish");
+    var (snap1, err1) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, false, t1, snap1, err1, staleEvent.WaitOne(0), true, alivePid), CaptureExclusionOutcome.ConfirmedOff, "round-trip ConfirmedOff");
+
+    var (_, s2, t2) = Settings.EditWithStamp(s => s.HideFromCapture = true);
+    Expect(s2 && t2 > t1, "second edit strictly advances stamp even immediately");
+    var (staleBeforeTray, errStale) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, t2, staleBeforeTray, errStale, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.Pending, "before tray applies t2, settings sees Pending (not success)");
+
+    Expect(CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t2, true, CaptureExclusionOutcome.FailedOn), () => staleEvent.Set(), () => staleEvent.Reset()), "publish FailedOn");
+    var (snapFailOn, _) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, t2, snapFailOn, false, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.FailedOn, "tray rejection surfaces FailedOn");
+
+    Expect(CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t2, true, CaptureExclusionOutcome.ConfirmedOn), () => staleEvent.Set(), () => staleEvent.Reset()), "publish ConfirmedOn");
+    var (snapOkOn, _) = CaptureStatusStore.Read(statusPath);
+    var confirmedOn = CaptureExclusionEvaluator.ResolveForSettings(true, true, t2, snapOkOn, false, staleEvent.WaitOne(0), true, alivePid);
+    Eq(confirmedOn, CaptureExclusionOutcome.ConfirmedOn, "recovery on retry reaches ConfirmedOn");
+    Eq(CaptureExclusionText.DescribeForSettings(confirmedOn).Note, CaptureExclusionText.ConfirmedOnNote, "ConfirmedOn shows no-dimming promise");
+
+    // Readable-but-write-locked status file (FileShare.Read) during a display rebuild that fails at unchanged stamp t2:
+    // old ConfirmedOn remains readable on disk, yet stale signal invalidates it -> Unverified until lock clears and retry succeeds.
+    using (var readOnlyLock = new FileStream(statusPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+    {
+        bool pubFailed = CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t2, true, CaptureExclusionOutcome.FailedOn), () => staleEvent.Set(), () => staleEvent.Reset());
+        Expect(!pubFailed, "Publish fails while status file is open with FileShare.Read");
+        Expect(!File.Exists(statusPath + ".tmp"), "failed Publish leaves no .tmp behind");
+        Expect(staleEvent.WaitOne(0), "failed Publish keeps stale signal set");
+
+        var (stillReadableSnap, stillReadableErr) = CaptureStatusStore.Read(statusPath);
+        Expect(!stillReadableErr && stillReadableSnap?.Outcome == CaptureExclusionOutcome.ConfirmedOn,
+            "old ConfirmedOn file is indeed still readable on disk under FileShare.Read");
+        var whileLocked = CaptureExclusionEvaluator.ResolveForSettings(true, true, t2, stillReadableSnap, stillReadableErr, staleEvent.WaitOne(0), true, alivePid);
+        Eq(whileLocked, CaptureExclusionOutcome.Unverified, "readable-but-write-locked ConfirmedOn MUST NOT stay ConfirmedOn during failed display rebuild");
+        Expect(!CaptureExclusionText.DescribeForSettings(whileLocked).Note.Contains("see no dimming", StringComparison.OrdinalIgnoreCase),
+            "no success claim while status update failed");
+    }
+    // Lock released: retry publishes FailedOn, then display retry publishes ConfirmedOn (same t2 stamp, settings unchanged).
+    Expect(CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t2, true, CaptureExclusionOutcome.FailedOn), () => staleEvent.Set(), () => staleEvent.Reset()),
+        "retry Publish succeeds once lock clears");
+    var (retriedFailSnap, _) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, t2, retriedFailSnap, false, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.FailedOn, "unlocked retry shows FailedOn");
+
+    Expect(CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t2, true, CaptureExclusionOutcome.ConfirmedOn), () => staleEvent.Set(), () => staleEvent.Reset()),
+        "subsequent display retry publishes ConfirmedOn");
+    var (retriedOkSnap, _) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, true, t2, retriedOkSnap, false, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.ConfirmedOn, "display recovery restores ConfirmedOn at same t2");
+
+    var (_, s3, t3) = Settings.EditWithStamp(s => s.HideFromCapture = false);
+    Expect(s3 && t3 > t2, "third edit advances stamp");
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, false, t3, retriedOkSnap, false, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.Pending, "before tray applies Off, status is Pending");
+
+    CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t3, false, CaptureExclusionOutcome.FailedOff), () => staleEvent.Set(), () => staleEvent.Reset());
+    var (snapFailOff, _) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, false, t3, snapFailOff, false, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.FailedOff, "rejected Off surfaces FailedOff");
+
+    CaptureStatusStore.Publish(statusPath, new CaptureStatusSnapshot(4242, startTicks, t3, false, CaptureExclusionOutcome.ConfirmedOff), () => staleEvent.Set(), () => staleEvent.Reset());
+    var (snapOkOff, _) = CaptureStatusStore.Read(statusPath);
+    Eq(CaptureExclusionEvaluator.ResolveForSettings(true, false, t3, snapOkOff, false, staleEvent.WaitOne(0), true, alivePid),
+        CaptureExclusionOutcome.ConfirmedOff, "recovery after FailedOff reaches ConfirmedOff");
+
+    CaptureStatusStore.TryDelete(statusPath);
+});
 
 // Clean up this test's own temp folder: delete only the files this test made, then the folder if empty (never a recursive delete).
-foreach (var f in new[] { "settings.json", "settings.bad.json", "settings.json.tmp", "startup-entry.txt", "log.txt" }) { try { File.Delete(Path.Combine(dir, f)); } catch { } }
+foreach (var f in new[] { "settings.json", "settings.bad.json", "settings.bad.json.tmp", "settings.json.tmp", "capture-status.json", "capture-status.json.tmp", "startup-entry.txt", "log.txt" }) { try { File.Delete(Path.Combine(dir, f)); } catch { } }
 try { if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir); } catch { }
 
 Console.WriteLine($"\n{passes} passed, {failures} failed");
