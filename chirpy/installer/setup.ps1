@@ -234,17 +234,80 @@ if ($RetireOnly) {   # (Chirpy-Setup.exe, after its install worked)
 # A copy already running from this folder (or from the earlier folder) is stopped cleanly first (only Chirpy instances, never unrelated scripts).
 $stopDirs = @($InstallDir) + @(if ($old) { $old })
 function Get-OwnedChirpy([string[]]$dirs) {
+    function Test-IsChirpyCmd([string]$cmd, [string]$norm) {
+        $tokens = New-Object System.Collections.Generic.List[string]
+        $sb = New-Object System.Text.StringBuilder
+        $inQ = $false
+        $hasTok = $false
+        $i = 0
+        $n = $cmd.Length
+        while ($i -lt $n) {
+            $c = $cmd[$i]
+            if ($c -eq [char]92) {
+                $bs = 0
+                while ($i -lt $n -and $cmd[$i] -eq [char]92) { $bs++; $i++ }
+                if ($i -lt $n -and $cmd[$i] -eq [char]34) {
+                    $pairs = [int]($bs / 2)
+                    if ($pairs -gt 0) { [void]$sb.Append(([string][char]92) * $pairs) }
+                    if (($bs % 2) -eq 1) { [void]$sb.Append([char]34) } else { $inQ = -not $inQ }
+                    $hasTok = $true
+                    $i++
+                } else {
+                    [void]$sb.Append(([string][char]92) * $bs)
+                    $hasTok = $true
+                }
+            } elseif ($c -eq [char]34) {
+                $inQ = -not $inQ
+                $hasTok = $true
+                $i++
+            } elseif ((-not $inQ) -and [char]::IsWhiteSpace($c)) {
+                if ($hasTok) { [void]$tokens.Add($sb.ToString()); [void]$sb.Clear(); $hasTok = $false }
+                $i++
+            } else {
+                [void]$sb.Append($c)
+                $hasTok = $true
+                $i++
+            }
+        }
+        if ($hasTok) { [void]$tokens.Add($sb.ToString()) }
+        if ($tokens.Count -lt 2) { return $false }
+        $scriptArg = $null
+        $k = 1
+        while ($k -lt $tokens.Count) {
+            $a = $tokens[$k]
+            if ($a -eq '--') {
+                if (($k + 1) -lt $tokens.Count) { $scriptArg = $tokens[$k + 1] }
+                break
+            }
+            if (($a -cmatch '^-[cm]') -or ($a -eq '-') -or ($a -eq '-h') -or ($a -eq '--help') -or ($a -eq '-V') -or ($a -eq '--version')) {
+                return $false
+            }
+            if (($a -ceq '-W') -or ($a -ceq '-X') -or ($a -eq '--check-hash-based-pycs')) {
+                $k += 2
+                continue
+            }
+            if ($a.StartsWith('-')) { $k++; continue }
+            $scriptArg = $a
+            break
+        }
+        if (-not $scriptArg) { return $false }
+        try {
+            $cand = if ([IO.Path]::IsPathRooted($scriptArg)) { [IO.Path]::GetFullPath($scriptArg) } else { [IO.Path]::GetFullPath((Join-Path $norm $scriptArg)) }
+            return (($cand -ieq ($norm + '\voicetool.py')) -or ($cand -ieq ($norm + '\light_start.py')))
+        } catch { return $false }
+    }
     return @(Get-CimInstance Win32_Process | Where-Object {
         $exe = $_.ExecutablePath
         $cmd = [string]$_.CommandLine
         if (-not ($_.Name -in 'python.exe', 'pythonw.exe') -or -not $exe -or -not $cmd) { return $false }
-        $inDir = $false
+        try { $exeNorm = [IO.Path]::GetFullPath($exe) } catch { return $false }
         foreach ($d in $dirs) {
             $norm = [IO.Path]::GetFullPath($d).TrimEnd('\')
-            if ($exe.StartsWith($norm + '\python\', [StringComparison]::OrdinalIgnoreCase)) { $inDir = $true; break }
+            if (($exeNorm -ieq ($norm + '\python\python.exe') -or $exeNorm -ieq ($norm + '\python\pythonw.exe')) -and (Test-IsChirpyCmd $cmd $norm)) {
+                return $true
+            }
         }
-        if (-not $inDir) { return $false }
-        return ($cmd -match '(?i)(?:^|[\s"\\/])(voicetool\.py|light_start\.py)(?:$|[\s"])')
+        return $false
     })
 }
 $running = @(Get-OwnedChirpy $stopDirs)

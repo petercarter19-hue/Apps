@@ -146,7 +146,7 @@ $ownedAppModules = @(
 )
 
 function Test-IsOwnedPycacheFile([string]$relDir, [string]$fileName) {
-    if ($fileName -notmatch '^([A-Za-z0-9_.-]+)\.cpython-\d+\.pyc$') { return $false }
+    if ($fileName -notmatch '^([A-Za-z0-9_.-]+)\.cpython-313(?:\.opt-[12])?\.pyc$') { return $false }
     $mod = $Matches[1]
     if ($hasManifest) {
         $prefix = if ($relDir) { "$relDir\$mod" } else { $mod }
@@ -328,10 +328,72 @@ function Remove-OwnedRuntimeTree([string]$baseDir, [string]$runtimeDir) {
 
 function Get-OwnedChirpyProcesses([string]$baseDir) {
     $norm = [IO.Path]::GetFullPath($baseDir).TrimEnd('\')
+    function Test-IsChirpyCmd([string]$cmd, [string]$installNorm) {
+        $tokens = New-Object System.Collections.Generic.List[string]
+        $sb = New-Object System.Text.StringBuilder
+        $inQ = $false
+        $hasTok = $false
+        $i = 0
+        $n = $cmd.Length
+        while ($i -lt $n) {
+            $c = $cmd[$i]
+            if ($c -eq [char]92) {
+                $bs = 0
+                while ($i -lt $n -and $cmd[$i] -eq [char]92) { $bs++; $i++ }
+                if ($i -lt $n -and $cmd[$i] -eq [char]34) {
+                    $pairs = [int]($bs / 2)
+                    if ($pairs -gt 0) { [void]$sb.Append(([string][char]92) * $pairs) }
+                    if (($bs % 2) -eq 1) { [void]$sb.Append([char]34) } else { $inQ = -not $inQ }
+                    $hasTok = $true
+                    $i++
+                } else {
+                    [void]$sb.Append(([string][char]92) * $bs)
+                    $hasTok = $true
+                }
+            } elseif ($c -eq [char]34) {
+                $inQ = -not $inQ
+                $hasTok = $true
+                $i++
+            } elseif ((-not $inQ) -and [char]::IsWhiteSpace($c)) {
+                if ($hasTok) { [void]$tokens.Add($sb.ToString()); [void]$sb.Clear(); $hasTok = $false }
+                $i++
+            } else {
+                [void]$sb.Append($c)
+                $hasTok = $true
+                $i++
+            }
+        }
+        if ($hasTok) { [void]$tokens.Add($sb.ToString()) }
+        if ($tokens.Count -lt 2) { return $false }
+        $scriptArg = $null
+        $k = 1
+        while ($k -lt $tokens.Count) {
+            $a = $tokens[$k]
+            if ($a -eq '--') {
+                if (($k + 1) -lt $tokens.Count) { $scriptArg = $tokens[$k + 1] }
+                break
+            }
+            if (($a -cmatch '^-[cm]') -or ($a -eq '-') -or ($a -eq '-h') -or ($a -eq '--help') -or ($a -eq '-V') -or ($a -eq '--version')) {
+                return $false
+            }
+            if (($a -ceq '-W') -or ($a -ceq '-X') -or ($a -eq '--check-hash-based-pycs')) {
+                $k += 2
+                continue
+            }
+            if ($a.StartsWith('-')) { $k++; continue }
+            $scriptArg = $a
+            break
+        }
+        if (-not $scriptArg) { return $false }
+        try {
+            $cand = if ([IO.Path]::IsPathRooted($scriptArg)) { [IO.Path]::GetFullPath($scriptArg) } else { [IO.Path]::GetFullPath((Join-Path $installNorm $scriptArg)) }
+            return (($cand -ieq ($installNorm + '\voicetool.py')) -or ($cand -ieq ($installNorm + '\light_start.py')))
+        } catch { return $false }
+    }
     return @(Get-CimInstance Win32_Process | Where-Object {
-        $_.Name -in 'python.exe', 'pythonw.exe' -and $_.ExecutablePath -and $_.CommandLine -and
-        $_.ExecutablePath.StartsWith($norm + '\python\', [StringComparison]::OrdinalIgnoreCase) -and
-        ($_.CommandLine -match '(?i)(?:^|[\s"\\/])(voicetool\.py|light_start\.py)(?:$|[\s"])')
+        if (-not ($_.Name -in 'python.exe', 'pythonw.exe') -or -not $_.ExecutablePath -or -not $_.CommandLine) { return $false }
+        try { $exeNorm = [IO.Path]::GetFullPath($_.ExecutablePath) } catch { return $false }
+        return (($exeNorm -ieq ($norm + '\python\python.exe') -or $exeNorm -ieq ($norm + '\python\pythonw.exe')) -and (Test-IsChirpyCmd ([string]$_.CommandLine) $norm))
     })
 }
 
@@ -500,10 +562,10 @@ if ($failed.Count -eq 0) {
     $canDelScript = Test-CanRemoveOwnedFile $dir $scriptPath 'uninstall.ps1'
     $canDelMarker = Test-CanRemoveOwnedFile $dir $markerPath $markerName
     if ($canDelManifest -and $canDelCmd -and $canDelScript -and $canDelMarker) {
-        Remove-OwnedFile $dir $manifestPath $manifestName
-        if ($failed.Count -eq 0) { Remove-OwnedFile $dir $cmdPath 'Uninstall Chirpy.cmd' }
+        Remove-OwnedFile $dir $cmdPath 'Uninstall Chirpy.cmd'
         if ($failed.Count -eq 0) { Remove-OwnedFile $dir $scriptPath 'uninstall.ps1' }
         if ($failed.Count -eq 0) { Remove-OwnedFile $dir $markerPath $markerName }
+        if ($failed.Count -eq 0) { Remove-OwnedFile $dir $manifestPath $manifestName }
     }
 }
 

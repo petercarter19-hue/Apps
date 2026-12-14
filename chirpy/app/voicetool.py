@@ -204,25 +204,28 @@ def _open_clipboard():
             time.sleep(0.02)
     win32clipboard.OpenClipboard()
 
-def save_clipboard():
+def _snapshot_open_clipboard():
     saved = []
+    fmt = win32clipboard.EnumClipboardFormats(0)
+    while fmt:
+        if fmt in _NON_TEXT_CLIPBOARD_FORMATS:
+            return None
+        try:
+            data = win32clipboard.GetClipboardData(fmt)
+        except Exception:
+            return None
+        if not isinstance(data, (bytes, str)):
+            return None
+        saved.append((fmt, data))
+        fmt = win32clipboard.EnumClipboardFormats(fmt)
+    return saved
+
+def save_clipboard():
     _open_clipboard()
     try:
-        fmt = win32clipboard.EnumClipboardFormats(0)
-        while fmt:
-            if fmt in _NON_TEXT_CLIPBOARD_FORMATS:
-                return None
-            try:
-                data = win32clipboard.GetClipboardData(fmt)
-            except Exception:
-                return None
-            if not isinstance(data, (bytes, str)):
-                return None
-            saved.append((fmt, data))
-            fmt = win32clipboard.EnumClipboardFormats(fmt)
+        return _snapshot_open_clipboard()
     finally:
         win32clipboard.CloseClipboard()
-    return saved
 
 def restore_clipboard(saved, expected_seq=None, expected_pid=0):
     _open_clipboard()
@@ -249,15 +252,16 @@ restore_clipboard._supports_expected_seq = True
 
 def set_clipboard_text(text):
     try:
-        backup = save_clipboard()
-    except Exception:
-        return False
-    try:
         _open_clipboard()
     except Exception:
         return False
     emptied = False
+    backup = None
     try:
+        backup = _snapshot_open_clipboard()
+        if backup is None:
+            log.warning("could not copy text safely: existing clipboard contents could not be backed up")
+            return False
         win32clipboard.EmptyClipboard()
         emptied = True
         win32clipboard.SetClipboardText(text, win32con.CF_UNICODETEXT)
@@ -283,6 +287,8 @@ def set_clipboard_text(text):
             win32clipboard.CloseClipboard()
         except Exception:
             pass
+
+_SYNTHETIC_CTRL_DEPTH = 0
 
 class _KEYBDINPUT(ctypes.Structure):
     _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD), ("dwFlags", wintypes.DWORD),
@@ -398,6 +404,7 @@ def wait_pending_restores(timeout=2.5, consume_failures=False):
 
 
 def paste(text, should_continue=None, on_restore_failed=None):
+    global _SYNTHETIC_CTRL_DEPTH
     if should_continue is not None and not should_continue():
         return False
     owner_token = os.urandom(16)
@@ -650,18 +657,25 @@ def paste(text, should_continue=None, on_restore_failed=None):
                         aborted_competing = True
                     elif should_continue is not None and not should_continue():
                         pass
+                    elif win32clipboard.GetClipboardSequenceNumber() != ours:
+                        log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
+                        aborted_competing = True
                     else:
                         kb = keyboard.Controller()
                         with kb.pressed(keyboard.Key.ctrl):
-                            if win32clipboard.GetClipboardSequenceNumber() != ours:
-                                log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
-                                aborted_competing = True
-                            elif should_continue is not None and not should_continue():
-                                pass
-                            else:
-                                attempted = True
-                                kb.tap("v")
-                                sent = True
+                            _SYNTHETIC_CTRL_DEPTH += 1
+                            try:
+                                if should_continue is not None and not should_continue():
+                                    pass
+                                elif win32clipboard.GetClipboardSequenceNumber() != ours:
+                                    log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
+                                    aborted_competing = True
+                                else:
+                                    attempted = True
+                                    kb.tap("v")
+                                    sent = True
+                            finally:
+                                _SYNTHETIC_CTRL_DEPTH -= 1
             if sent:
                 time.sleep(1.0)
         except Exception:
@@ -1145,8 +1159,12 @@ class VoiceTool:
         self._stuck_logged = False
         self._quitting = False
         self._last_restore_failed = None
+        self._last_restore_failed_token = None
         self._last_restore_pending = False
         self._hook_restarted_at = float("-inf")
+        self._physical_ctrl_vks = set()
+        self._card_token_seq = 0
+        self._active_copy_token = None
 
     def _filter(self, msg, data):
         try:
@@ -1164,6 +1182,13 @@ class VoiceTool:
         if data.vkCode == VK_LCONTROL and data.scanCode == ALTGR_CTRL_SCAN:
             return True
         down = msg in (win32con.WM_KEYDOWN, win32con.WM_SYSKEYDOWN)
+        if data.vkCode in (win32con.VK_CONTROL, 0xA2, 0xA3):
+            if down:
+                self._physical_ctrl_vks.add(data.vkCode)
+            else:
+                self._physical_ctrl_vks.discard(data.vkCode)
+                if data.vkCode == win32con.VK_CONTROL:
+                    self._physical_ctrl_vks.clear()
         trigger = self.triggers.get(data.vkCode)
         if trigger and not (CONFIG.get("enabled", True) and CONFIG.get(f"{trigger.name}_enabled", True)):
             trigger = None
@@ -1228,6 +1253,7 @@ class VoiceTool:
 
         gen = self._hook_gen + 1
         old = self.listener
+        self._physical_ctrl_vks.clear()
         heard = []
 
         def on_key(msg, data):
@@ -1918,8 +1944,13 @@ class VoiceTool:
             if card_body:
                 parts.append(card_body)
             parts.append("Copy the corrected text here.")
-            self._card(title, " ".join(parts), seconds=60,
-                       buttons=[("Copy", lambda: set_clipboard_text(copy_text)), ("Close", lambda: None)])
+            self._show_tracked_card(
+                self._next_card_token(),
+                title,
+                " ".join(parts),
+                seconds=60,
+                buttons=[("Copy", lambda txt=copy_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+            )
         elif card_title:
             self._card(card_title, card_body)
 
@@ -1973,7 +2004,11 @@ class VoiceTool:
     def _triggers_or_modifiers_held(self):
         if any(x.key_down for x in self.triggers.values()):
             return True
-        held_vks = {win32con.VK_SHIFT, win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN}
+        if getattr(self, "_physical_ctrl_vks", None):
+            return True
+        held_vks = {win32con.VK_SHIFT, win32con.VK_MENU, win32con.VK_LWIN, win32con.VK_RWIN}
+        if _SYNTHETIC_CTRL_DEPTH == 0:
+            held_vks.add(win32con.VK_CONTROL)
         held_vks.update(self.triggers.keys())
         return any(bool(win32api.GetAsyncKeyState(vk) & 0x8000) for vk in held_vks)
 
@@ -1992,9 +2027,13 @@ class VoiceTool:
             time.sleep(min(poll, rem))
 
     @staticmethod
-    def _recopy_selection(target_pid=0):
-
-        return commands.selected_text(_open_clipboard, save_clipboard, restore_clipboard, target_pid=target_pid)
+    def _recopy_selection(target_pid=0, expected_probe=None, status=None):
+        kwargs = {"target_pid": target_pid}
+        if expected_probe is not None:
+            kwargs["expected_probe"] = expected_probe
+        if status is not None:
+            kwargs["status"] = status
+        return commands.selected_text(_open_clipboard, save_clipboard, restore_clipboard, **kwargs)
 
     def _window_problem(self, context, now):
 
@@ -2021,6 +2060,21 @@ class VoiceTool:
             return "changed"
         return None
 
+    @staticmethod
+    def _has_verified_caret(state, is_password=False):
+        if not isinstance(state, tuple) or len(state) != 2:
+            return False
+        kind, tok = state
+        if kind == "unreadable":
+            return False
+        if is_password:
+            return kind == "none" and tok is None
+        if kind == "none":
+            return isinstance(tok, str) and bool(tok) and not tok.startswith("doc:")
+        if kind == "selected":
+            return isinstance(tok, str) and bool(tok)
+        return False
+
     def _destination_problem(self, context, now):
 
         problem = self._window_problem(context, now) or self._field_problem(context, now)
@@ -2028,11 +2082,10 @@ class VoiceTool:
             return problem
         sel_before = context.get("selection_state")
         sel_after = now.get("selection_state")
-        if sel_before is None or sel_after is None:
+        is_pw = bool(context.get("is_password") or now.get("is_password"))
+        if not self._has_verified_caret(sel_before, is_password=is_pw):
             return "unchecked"
-        if sel_before == ("unreadable", None) or sel_after == ("unreadable", None):
-            return "unchecked"
-        if isinstance(sel_after, tuple) and sel_after[0] == "selected" and not sel_after[1]:
+        if not self._has_verified_caret(sel_after, is_password=is_pw):
             return "unchecked"
         if sel_before != sel_after:
             return "changed"
@@ -2064,10 +2117,18 @@ class VoiceTool:
             if not recopy:
                 return None
             target_pid = context.get("pid") or now.get("pid") or 0
+            expected_probe = context.get("selection_probe_id") or context.get("selection_id")
+            recopy_st = {}
             try:
-                again = self._recopy_selection(target_pid=target_pid)
+                again = self._recopy_selection(target_pid=target_pid, expected_probe=expected_probe, status=recopy_st)
             except TypeError:
-                again = self._recopy_selection()
+                try:
+                    again = self._recopy_selection(target_pid=target_pid)
+                except TypeError:
+                    again = self._recopy_selection()
+            if recopy_st.get("restored") is False:
+                self._last_restore_failed = "recopy"
+                return "restore_failed"
             if not (again or "").strip():
                 return "unchecked"
             return None if commands.selection_identity(again) == context["selection_id"] else "changed"
@@ -2075,19 +2136,61 @@ class VoiceTool:
             log.exception("could not check that the selection is unchanged")
             return "unchecked"
 
-    def _deliver(self, t, text, target, what, replacing=None, dest=None, kept="It's saved in History, or copy it here.", copy_text=None):
+    def _next_card_token(self):
+        self._card_token_seq = getattr(self, "_card_token_seq", 0) + 1
+        return self._card_token_seq
 
+    def _show_tracked_card(self, token, title, body, buttons=None, seconds=60, preserve_other_copy=False):
+        active = getattr(self, "_active_copy_token", None)
+        if preserve_other_copy and active not in (None, token):
+            log.warning("preserved active recovery card instead of overwriting with %s", title)
+            return False
+        has_copy = any(label == "Copy" for label, _ in (buttons or ()))
+        wrapped = []
+        for label, action in (buttons or ()):
+            if label == "Copy":
+                def _wrapped_copy(fn=action, tok=token):
+                    res = fn()
+                    if res is not False and getattr(self, "_active_copy_token", None) == tok:
+                        self._active_copy_token = None
+                    return res
+                wrapped.append((label, _wrapped_copy))
+            elif label == "Close":
+                def _wrapped_close(fn=action, tok=token):
+                    if getattr(self, "_active_copy_token", None) == tok:
+                        self._active_copy_token = None
+                    return fn()
+                wrapped.append((label, _wrapped_close))
+            else:
+                wrapped.append((label, action))
+        if has_copy:
+            self._active_copy_token = token
+        elif active == token:
+            self._active_copy_token = None
+        self._card(title, body, seconds=seconds, buttons=wrapped)
+        return True
+
+    def _deliver(self, t, text, target, what, replacing=None, dest=None, kept="It's saved in History, or copy it here.", copy_text=None, history_unsaved=False, card_token=None):
+
+        token = card_token or self._next_card_token()
         if not self._wait_for_release(t):
             if self._quitting:
                 log.info("%s not typed: Chirpy is closing", what)
                 return False
             log.warning("%s not typed: trigger or modifier key stayed held past timeout", what)
             shown_text = text if copy_text is None else copy_text
-            self._card("Not typed: key still held",
-                       f"Your {what} wasn't typed because a key was still held down. " + kept,
-                       seconds=60, buttons=[("Copy", lambda: set_clipboard_text(shown_text)), ("Close", lambda: None)])
+            self._show_tracked_card(
+                token,
+                "Not typed: key still held",
+                f"Your {what} wasn't typed because a key was still held down. " + kept,
+                seconds=60,
+                buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+            )
             return False
-        return self._deliver_now(text, target, what, replacing, kept=kept, dest=dest, copy_text=copy_text)
+        return self._deliver_now(
+            text, target, what, replacing, kept=kept, dest=dest, copy_text=copy_text,
+            history_unsaved=history_unsaved, card_token=token,
+        )
 
     def _delivery_problem(self, target, now, what, replacing, recopy=True, dest=None):
 
@@ -2104,6 +2207,9 @@ class VoiceTool:
             problem = self._selection_problem(replacing, now, recopy)
             if problem:
                 log.warning("%s not typed over the selection: %s", what, problem)
+                if problem == "restore_failed":
+                    return ("Clipboard wasn't restored",
+                            f"Your {what} wasn't put over the selection because Windows couldn't put your earlier clipboard back. ")
                 if problem == "changed":
                     return ("Not replaced: the selection changed",
                             f"The text you had selected has changed, so your {what} wasn't put over what's selected now. ")
@@ -2121,21 +2227,30 @@ class VoiceTool:
                         f"Your {what} wasn't typed because the active box or cursor changed. ")
         return None
 
-    def _deliver_now(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None):
-        ok, _ = self._deliver_now_result(text, target, what, replacing=replacing, kept=kept, dest=dest, copy_text=copy_text, show_card=True)
+    def _deliver_now(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, history_unsaved=False, card_token=None):
+        ok, _ = self._deliver_now_result(
+            text, target, what, replacing=replacing, kept=kept, dest=dest, copy_text=copy_text,
+            show_card=True, history_unsaved=history_unsaved, card_token=card_token,
+        )
         return ok
 
-    def _deliver_now_result(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, show_card=True):
+    def _deliver_now_result(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, show_card=True, history_unsaved=False, card_token=None):
 
         shown_text = text if copy_text is None else copy_text
+        token = card_token or self._next_card_token()
         problem = self._delivery_problem(target, self._front_window() or {}, what, replacing, dest=dest)
         if problem is None and replacing:
 
             problem = self._delivery_problem(target, self._front_window() or {}, what, replacing, recopy=False, dest=dest)
         if problem:
             if show_card:
-                self._card(problem[0], problem[1] + kept,
-                           seconds=60, buttons=[("Copy", lambda: set_clipboard_text(shown_text)), ("Close", lambda: None)])
+                self._show_tracked_card(
+                    token,
+                    problem[0],
+                    problem[1] + kept,
+                    seconds=60,
+                    buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                )
             return False, (problem[0], problem[1].rstrip())
         if self._quitting:
             log.info("%s not typed: Chirpy is closing", what)
@@ -2153,27 +2268,34 @@ class VoiceTool:
                 return False
             return True
 
-        def _parse_caret(sel_state):
+        def _parse_caret(sel_state, probe_dict=None):
             if not isinstance(sel_state, tuple) or len(sel_state) != 2:
                 return None
-            kind, token = sel_state
-            if not isinstance(token, str):
+            kind, tok = sel_state
+            if not isinstance(tok, str):
                 return None
-            if kind == "none" and token.startswith("caret:"):
-                parts = token.split(":")
+            if kind == "none" and tok.startswith("window:"):
+                win_ctx = (probe_dict or {}).get("caret_window")
+                if (isinstance(win_ctx, tuple) and len(win_ctx) == 2
+                        and isinstance(win_ctx[0], str) and isinstance(win_ctx[1], str)):
+                    return ("window", win_ctx)
+                return None
+            if kind == "none" and tok.startswith("caret:"):
+                parts = tok.split(":")
                 if len(parts) >= 2 and parts[1].isdigit():
                     return ("strict", int(parts[1]))
-            if kind == "selected" and ":" in token:
-                parts = token.split(":")
+            if kind == "selected" and ":" in tok:
+                parts = tok.split(":")
                 if parts[0].isdigit():
                     return ("selected_start", int(parts[0]))
-            if kind == "none" and ":" in token:
-                parts = token.split(":")
+            if kind == "none" and ":" in tok:
+                parts = tok.split(":")
                 if parts[0].isdigit():
                     return ("legacy", int(parts[0]))
             return None
 
-        base_caret = _parse_caret(baseline.get("selection_state")) if baseline else None
+        base_caret = _parse_caret(baseline.get("selection_state"), baseline) if baseline else None
+        last_seen_caret = [base_caret[1] if (base_caret is not None and base_caret[0] != "window") else 0]
 
         def _can_continue_typing(so_far=""):
             if self._quitting or self._triggers_or_modifiers_held():
@@ -2200,17 +2322,47 @@ class VoiceTool:
                 sel_after = now.get("selection_state")
                 if not isinstance(sel_after, tuple) or sel_after == ("unreadable", None) or sel_after[0] != "none":
                     return False
+                is_pw = bool(baseline.get("is_password") or now.get("is_password"))
+                if not is_pw and base_caret is None:
+                    return False
                 if so_far and base_caret is not None:
-                    now_caret = _parse_caret(sel_after)
-                    if base_caret[0] == "strict" and now_caret is None:
+                    now_caret = _parse_caret(sel_after, now)
+                    if now_caret is None:
                         return False
-                    if now_caret is not None:
+                    if base_caret[0] == "window":
+                        if now_caret[0] != "window":
+                            return False
+                        base_left, base_right = base_caret[1]
+                        now_left, now_right = now_caret[1]
+                        if now_right != base_right:
+                            return False
+                        variants = [so_far]
+                        crlf = so_far.replace("\n", "\r\n")
+                        if crlf != so_far:
+                            variants.append(crlf)
+                        matched_k = None
+                        for var in variants:
+                            lo_k = max(last_seen_caret[0], len(var) - 16)
+                            for k in range(len(var), lo_k - 1, -1):
+                                if (base_left + var[:k])[-512:] == now_left:
+                                    matched_k = k
+                                    break
+                            if matched_k is not None:
+                                break
+                        if matched_k is None:
+                            return False
+                        last_seen_caret[0] = max(last_seen_caret[0], matched_k)
+                    else:
+                        if now_caret[0] == "window":
+                            return False
                         u16_lf = len(so_far.encode("utf-16-le", "surrogatepass")) // 2
                         u16_crlf = len(so_far.replace("\n", "\r\n").encode("utf-16-le", "surrogatepass")) // 2
-                        allowed = {base_caret[1] + u16_lf, base_caret[1] + u16_crlf, base_caret[1] + len(so_far)}
-                        if base_caret[0] == "legacy" and sel_after == baseline.get("selection_state"):
-                            pass
-                        elif now_caret[1] not in allowed:
+                        max_emitted = max(u16_lf, u16_crlf, len(so_far))
+                        max_allowed = base_caret[1] + max_emitted
+                        if now_caret[1] < last_seen_caret[0] or now_caret[1] > max_allowed:
+                            return False
+                        last_seen_caret[0] = now_caret[1]
+                        if max_emitted - (now_caret[1] - base_caret[1]) > 16:
                             return False
             return True
 
@@ -2228,25 +2380,41 @@ class VoiceTool:
 
         def _on_restore_failed(reason):
             self._last_restore_failed = reason
+            self._last_restore_failed_token = token
             delivery_state["restore_failed"] = reason
             if self._quitting:
                 return
             if not delivery_state["done"]:
                 return
             if delivery_state["typed"]:
-                if getattr(self, "_current_history_unsaved", False):
-                    self._card("Clipboard wasn't restored",
-                               "Chirpy typed your words, but couldn't save them to History and Windows couldn't put your earlier clipboard back. You can copy them here.",
-                               seconds=60, buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)])
+                if history_unsaved:
+                    self._show_tracked_card(
+                        token,
+                        "Clipboard wasn't restored",
+                        "Chirpy typed your words, but couldn't save them to History and Windows couldn't put your earlier clipboard back. You can copy them here.",
+                        seconds=60,
+                        buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                        preserve_other_copy=True,
+                    )
                 else:
-                    self._card("Clipboard wasn't restored",
-                               "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
-                               seconds=60, buttons=[("Close", lambda: None)])
+                    self._show_tracked_card(
+                        token,
+                        "Clipboard wasn't restored",
+                        "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
+                        seconds=60,
+                        buttons=[("Close", lambda: None)],
+                        preserve_other_copy=True,
+                    )
             else:
                 body_now = delivery_state["card_body"] or f"Your {what} couldn't be typed cleanly in place right now."
-                self._card("Clipboard wasn't restored",
-                           f"{body_now} Windows couldn't put your earlier clipboard back. {kept}",
-                           seconds=60, buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)])
+                self._show_tracked_card(
+                    token,
+                    "Clipboard wasn't restored",
+                    f"{body_now} Windows couldn't put your earlier clipboard back. {kept}".strip(),
+                    seconds=60,
+                    buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                    preserve_other_copy=True,
+                )
 
         self._pasting = True
         self._last_restore_failed = None
@@ -2271,9 +2439,23 @@ class VoiceTool:
             delivery_state["typed"] = True
             self._last_restore_pending = (ok == "restore_pending")
             if delivery_state["restore_failed"] and not self._quitting:
-                self._card("Clipboard wasn't restored",
-                           "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
-                           seconds=60, buttons=[("Close", lambda: None)])
+                if history_unsaved:
+                    self._show_tracked_card(
+                        token,
+                        "Clipboard wasn't restored",
+                        "Chirpy typed your words, but couldn't save them to History and Windows couldn't put your earlier clipboard back. You can copy them here.",
+                        seconds=60,
+                        buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                    )
+                else:
+                    self._show_tracked_card(
+                        token,
+                        "Clipboard wasn't restored",
+                        "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
+                        seconds=60,
+                        buttons=[("Close", lambda: None)],
+                        preserve_other_copy=True,
+                    )
             return True, None
         if ok == "paste_partial":
             title = "Cleaned text ready"
@@ -2293,8 +2475,13 @@ class VoiceTool:
             full_body = f"{body} Windows couldn't put your earlier clipboard back. {kept}".strip()
         if not self._quitting and show_card:
             delivery_state["recovery_shown"] = True
-            self._card(title, full_body, seconds=60,
-                       buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)])
+            self._show_tracked_card(
+                token,
+                title,
+                full_body,
+                seconds=60,
+                buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+            )
         return False, (title, body)
 
     @staticmethod
@@ -2346,17 +2533,22 @@ class VoiceTool:
         last = getattr(self, "_last_insert", None)
         before = last["text"] if last and last["hwnd"] == target and time.monotonic() - last["at"] <= light_keys.CONTINUE_SECONDS else ""
         typing = light_keys.continue_dictation(text, before)
-        self._current_history_unsaved = (history_status == "failed")
-        try:
-            typed = bool(text) and self._deliver(t, typing, target, "dictation", dest=dest, kept=kept, copy_text=text)
-            if typed:
-                self._last_insert = {"hwnd": target, "text": typing, "at": time.monotonic()}
-                if history_status == "failed" and not self._quitting and not self._last_restore_failed:
-                    self._card("Couldn't save to History",
-                               "Chirpy typed your words, but couldn't save them to History. You can copy them here.",
-                               seconds=60, buttons=[("Copy", lambda: set_clipboard_text(text)), ("Close", lambda: None)])
-        finally:
-            self._current_history_unsaved = False
+        delivery_token = self._next_card_token()
+        history_unsaved = (history_status == "failed")
+        typed = bool(text) and self._deliver(
+            t, typing, target, "dictation", dest=dest, kept=kept, copy_text=text,
+            history_unsaved=history_unsaved, card_token=delivery_token,
+        )
+        if typed:
+            self._last_insert = {"hwnd": target, "text": typing, "at": time.monotonic()}
+            if history_unsaved and not self._quitting and getattr(self, "_last_restore_failed_token", None) != delivery_token:
+                self._show_tracked_card(
+                    delivery_token,
+                    "Couldn't save to History",
+                    "Chirpy typed your words, but couldn't save them to History. You can copy them here.",
+                    seconds=60,
+                    buttons=[("Copy", lambda txt=text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                )
         self._done(typed or not text)
         usual_words.count_dictation(corrections.USUAL, text, history=HERE / "history.jsonl", on=keep and history_status == "saved", changed=bool(usual))
 
@@ -2537,6 +2729,7 @@ def main():
             log.warning("could not raise priority: %s", e)
     tool = None
     requested = threading.Event()
+    stop_requested = threading.Event()
 
     def wait_for_requests(event):
         while True:
@@ -2550,6 +2743,8 @@ def main():
         win32event.WaitForSingleObject(stop_ev, win32event.INFINITE)
         if tool is not None:
             tool.ui.put(tool._quit)
+        else:
+            stop_requested.set()
 
     try:
 
@@ -2564,7 +2759,9 @@ def main():
             tool.test_mode = True
         else:
             tool = VoiceTool()
-        if show_window or requested.is_set():
+        if stop_requested.is_set():
+            tool.ui.put(tool._quit)
+        elif show_window or requested.is_set():
             tool.ui.put(tool._open_app)
         tool.run(hardware=not test)
     except Exception:

@@ -193,7 +193,7 @@ ALT = 0xA4
 
 
 def verified_win(hwnd=10, focus=101, field_id=(1, 101), title="Draft", app="notepad.exe",
-                 selection_state=("none", None), pid=100):
+                 selection_state=("none", "caret:0:0:init:init"), pid=100):
     return {
         "app": app,
         "title": title,
@@ -446,7 +446,7 @@ def test_c1_dictation_refuses_when_selection_changes_from_one_text_to_another(mo
 def test_c1_dictation_refuses_when_selection_becomes_unreadable(monkeypatch):
     pasted = []
     tool = make_tool(monkeypatch, pasted)
-    state = {"win": verified_win(selection_state=("none", None))}
+    state = {"win": verified_win()}
     monkeypatch.setattr(tool, "_front_window", lambda: dict(state["win"]))
 
     tool._handle("trigger", tool.triggers[ALT], True, 1.0)
@@ -1023,6 +1023,8 @@ def test_r2_unicode_fallback_stops_on_changed_browser_field_sharing_same_hwnd_an
                 "is_password": False,
                 "is_read_only": False,
             }
+        else:
+            browser["probe"]["selection_state"] = ("none", f"{len(so_far)}:after")
 
     si = wire_fake_send_input(monkeypatch, on_batch=on_batch)
     full_text = "FirstParSecondPartThirdPart"
@@ -1078,6 +1080,8 @@ def test_r2_unicode_fallback_stops_truthfully_when_field_becomes_uncertain_midst
     def become_uncertain_after_chunk1(chunk, so_far):
         if len(so_far) >= 8:
             browser["probe"] = dict(uncertain_probe)
+        else:
+            browser["probe"]["selection_state"] = ("none", f"{len(so_far)}:after")
 
     si = wire_fake_send_input(monkeypatch, on_batch=become_uncertain_after_chunk1)
     dest = tool._front_window()
@@ -1110,17 +1114,19 @@ def test_r2_unicode_fallback_refuses_untrusted_initial_target_and_stops_on_windo
 
     # Case 2: Valid initial target switches to another window after first chunk -> stops mid-stream cleanly!
     monkeypatch.setattr(vt, "_UNICODE_CHUNK_SIZE", 8)
-    state = {"hwnd": 10, "title": "Tab A - Chrome"}
+    state = {"hwnd": 10, "title": "Tab A - Chrome", "sel": ("none", "caret:0:0:init:init")}
     monkeypatch.setattr(
         tool,
         "_front_window",
-        lambda: verified_win(hwnd=state["hwnd"], title=state["title"]),
+        lambda: verified_win(hwnd=state["hwnd"], title=state["title"], selection_state=state["sel"]),
     )
 
     def switch_after_first_chunk(chunk, so_far):
         if len(so_far) >= 8:
             state["hwnd"] = 99
             state["title"] = "Bank - Chrome"
+        else:
+            state["sel"] = ("none", f"caret:{len(so_far)}:{len(so_far)}:p:d")
 
     si2 = wire_fake_send_input(monkeypatch, on_batch=switch_after_first_chunk)
     tool.cards.clear()
@@ -2578,8 +2584,8 @@ try {{ & '{str(app_dir / "uninstall.ps1").replace("'", "''")}' -Yes }} finally {
     pstate = json.loads(state_file.read_text(encoding="utf-8-sig"))
     assert 777001 in pstate.get("stopped_pids", [])
     assert 888002 not in pstate.get("stopped_pids", []), "Unrelated script sharing python runtime must NEVER be killed!"
-    assert r"voicetool\.py" in (BASE_DIR / "app" / "Stop Chirpy.cmd").read_text(encoding="utf-8")
-    assert r"voicetool\.py" in (INSTALLER_DIR / "chirpy.iss").read_text(encoding="utf-8")
+    assert "Test-IsChirpyCmd" in (BASE_DIR / "app" / "Stop Chirpy.cmd").read_text(encoding="utf-8")
+    assert "Test-IsChirpyCmd" in (INSTALLER_DIR / "chirpy.iss").read_text(encoding="utf-8")
 
 
 def test_final_7_zip_setup_no_purge_and_uninstall_retry_preserves_edited(tmp_path):
@@ -2682,3 +2688,893 @@ def test_neon_b3_teach_unverified_and_save_fail_never_claims_saved(monkeypatch, 
     assert "Copy" in button_map(tool.cards[-1])
     button_map(tool.cards[-1])["Copy"]()
     assert copied == ["Kubernetes"]
+
+
+# ==============================================================================
+# Focused recheck repairs (items 1-6)
+# ==============================================================================
+
+def test_recheck_1_paste_handles_synthetic_ctrl_and_rechecks_sequence_after_last_probe(monkeypatch):
+    # Case A: Windows reports synthetic Key.ctrl pressed via GetAsyncKeyState(VK_CONTROL) during kb.pressed(ctrl).
+    # Normal dictation in Notepad and Chrome must STILL type once, while physical held Ctrl before paste must block!
+    for app_name, hwnd, field_id in (
+        ("notepad.exe", 10, ("win32_edit", 20)),
+        ("chrome.exe", 500, ("uia", "compose-box")),
+    ):
+        cb = FakeClipboard({13: "Earlier clip"})
+        wire_fake_clipboard(monkeypatch, cb)
+        tool = make_tool(monkeypatch)
+        win = {
+            "app": app_name,
+            "title": "Draft",
+            "hwnd": hwnd,
+            "focus": 20,
+            "pid": 100,
+            "field_id": field_id,
+            "selection_state": ("none", "caret:0:0:init:init"),
+        }
+        monkeypatch.setattr(tool, "_front_window", lambda w=win: dict(w))
+        key_state = {"syn_ctrl": False, "phys_ctrl": False}
+        monkeypatch.setattr(
+            vt.win32api,
+            "GetAsyncKeyState",
+            lambda vk, ks=key_state: 0x8000 if (vk == 0x11 and (ks["syn_ctrl"] or ks["phys_ctrl"])) else 0,
+        )
+        tapped = []
+
+        class SyntheticCtrlKb:
+            def pressed(self, k):
+                class _Ctx:
+                    def __enter__(s):
+                        key_state["syn_ctrl"] = True
+                        return s
+
+                    def __exit__(s, *e):
+                        key_state["syn_ctrl"] = False
+                        return False
+
+                return _Ctx()
+
+            def tap(self, k):
+                tapped.append((k, key_state["syn_ctrl"]))
+
+        monkeypatch.setattr(vt.keyboard, "Controller", SyntheticCtrlKb)
+        monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+
+        ok, card_info = tool._deliver_now_result("Normal dictated text.", hwnd, "dictation", dest=win)
+        assert ok is True and card_info is None, f"{app_name} paste was falsely blocked by own synthetic Ctrl"
+        assert tapped == [("v", True)], f"{app_name} must tap 'v' exactly once while synthetic Ctrl is down"
+        assert cb.data == {13: "Earlier clip"}
+
+        # Physical Ctrl held BEFORE paste starts MUST still block!
+        tapped.clear()
+        key_state["phys_ctrl"] = True
+        ok_phys, _ = tool._deliver_now_result("Blocked text.", hwnd, "dictation", dest=win)
+        assert ok_phys is False
+        assert tapped == []
+        assert cb.data == {13: "Earlier clip"}
+
+    # Case B: Non-injected physical Ctrl keydown reported via _filter during synthetic Ctrl MUST also block!
+    cb_phys = FakeClipboard({13: "Saved clip"})
+    wire_fake_clipboard(monkeypatch, cb_phys)
+    tool_p = make_tool(monkeypatch)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    win_p = verified_win(selection_state=("none", "caret:0:0:init:init"))
+    monkeypatch.setattr(tool_p, "_front_window", lambda: dict(win_p))
+    tapped_p = []
+
+    class HookPhysKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s):
+                    # Deliver a non-injected physical LCONTROL keydown right after Ctrl press:
+                    tool_p._filter(vt.win32con.WM_KEYDOWN, vt._KBDLLHOOKSTRUCT(0xA2, 0x1D, 0, 0, 0))
+                    return s
+
+                def __exit__(s, *e):
+                    tool_p._filter(vt.win32con.WM_KEYUP, vt._KBDLLHOOKSTRUCT(0xA2, 0x1D, 0, 0, 0))
+                    return False
+
+            return _Ctx()
+
+        def tap(self, k):
+            tapped_p.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", HookPhysKb)
+    ok_hook, _ = tool_p._deliver_now_result("Should block", 10, "dictation", dest=win_p)
+    assert ok_hook is False
+    assert tapped_p == []
+    assert cb_phys.data == {13: "Saved clip"}
+
+    # Case C: Competing copy happens DURING the final blocking should_continue() probe (call 4 inside ctrl) -> Ctrl+V MUST abort!
+    cb2 = FakeClipboard({13: "Initial clip"})
+    wire_fake_clipboard(monkeypatch, cb2)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    tapped2 = []
+
+    class ProbeRaceKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s):
+                    return s
+
+                def __exit__(s, *e):
+                    return False
+
+            return _Ctx()
+
+        def tap(self, k):
+            tapped2.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", ProbeRaceKb)
+    probes = {"n": 0}
+
+    def competing_on_last_probe():
+        probes["n"] += 1
+        # Call 4 is the final blocking probe inside `with kb.pressed(Key.ctrl):` right before Ctrl+V dispatch!
+        if probes["n"] >= 4:
+            cb2.data = {13: "User fresh external copy"}
+            cb2.seq += 1
+            cb2.owner_pid = 999
+        return True
+
+    res = vt.paste("Dictation words", should_continue=competing_on_last_probe)
+    assert res == "clipboard_unchanged"
+    assert probes["n"] >= 4
+    assert tapped2 == [], "Must recheck clipboard sequence AFTER last blocking probe before Ctrl+V dispatch"
+    assert cb2.data == {13: "User fresh external copy"}
+
+
+def test_recheck_2_missing_caret_proof_fails_closed(monkeypatch):
+    # Case A: UIA empty selection range list (even with readable DocumentRange) MUST fail closed (not doc:0:...)!
+    class FakeDoc:
+        def get_text(self, limit):
+            return "Existing document text"
+
+        def release(self):
+            pass
+
+    snap_empty = commands._query_uia_focus_from_objs(
+        ("uia", "box"), get_sel_ranges=lambda: [], get_doc_range=lambda: FakeDoc(), is_password=False
+    )
+    assert snap_empty["selection_state"] == ("unreadable", None)
+
+    # Case B: UIA collapsed range with missing DocumentRange on non-password field MUST fail closed!
+    class CollapsedRng:
+        def compare_endpoints(self, *a):
+            return 0
+
+    snap_nodoc = commands._query_uia_focus_from_objs(
+        ("uia", "box"), get_sel_ranges=lambda: [CollapsedRng()], get_doc_range=lambda: None, is_password=False
+    )
+    assert snap_nodoc["selection_state"] == ("unreadable", None)
+
+    # Existing password handling remains intact:
+    snap_pw = commands._query_uia_focus_from_objs(
+        ("uia", "pw"), get_sel_ranges=lambda: [CollapsedRng()], get_doc_range=lambda: None, is_password=True
+    )
+    assert snap_pw["selection_state"] == ("none", None)
+
+    # Case C: Repeated equal unknown/doc-only selection_state on ordinary non-password field refuses delivery!
+    for bad_state in (("none", None), ("none", "doc:0:5:empty:deadbeef")):
+        with monkeypatch.context() as mp:
+            pasted = []
+            tool = make_tool(mp, pasted)
+            win = verified_win(selection_state=bad_state)
+            mp.setattr(tool, "_front_window", lambda w=win: dict(w))
+            tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+            tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+            run_jobs(tool)
+            assert pasted == [], f"Must refuse ordinary delivery without caret proof: {bad_state!r}"
+            assert tool.cards and "Copy" in button_map(tool.cards[-1])
+
+    # Case D: Lost caret, backward jump, and stagnant caret past lag bound fail closed during _send_unicode_text!
+    for mid_state, text_to_type, max_len in (
+        (("none", None), "Hello world", 1),
+        (("none", "0:0:init"), "ABCDEFGHIJKLMNOPQRSTUVWX", 17),
+    ):
+        cb = FakeClipboard({2: 12345})
+        wire_fake_clipboard(monkeypatch, cb)
+        tool = make_tool(monkeypatch)
+        copied = []
+        monkeypatch.setattr(vt, "set_clipboard_text", lambda txt: copied.append(txt))
+        browser = {
+            "hwnd": 500,
+            "app_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+            "title": "Compose - Chrome",
+            "focus": 505,
+            "pid": 300,
+            "probe": {
+                "field_id": ("uia", "box"),
+                "selection_state": ("none", "0:0:init"),
+                "is_password": False,
+                "is_read_only": False,
+            },
+        }
+        _wire_window_probe_env(monkeypatch, lambda: browser, [])
+
+        def mutate_after_char1(ch, so_far, ms=mid_state):
+            if len(so_far) >= 1:
+                browser["probe"]["selection_state"] = ms
+
+        si = wire_fake_send_input(monkeypatch, on_batch=mutate_after_char1)
+        ok, card_info = tool._deliver_now_result(text_to_type, 500, "dictation", dest=tool._front_window())
+        assert ok is False
+        assert 1 <= len(si.text()) <= max_len, f"Expected early stop for {mid_state!r}, got {len(si.text())}"
+        assert card_info and card_info[0] == "Cleaned text ready"
+
+    # Case E: Asynchronous UIA caret lagging 1-2 chars behind SendInput catches up monotonically and completes!
+    cb_lag = FakeClipboard({2: 12345})
+    wire_fake_clipboard(monkeypatch, cb_lag)
+    tool_lag = make_tool(monkeypatch)
+    browser_lag = {
+        "hwnd": 500,
+        "app_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "title": "Compose - Chrome",
+        "focus": 505,
+        "pid": 300,
+        "probe": {
+            "field_id": ("uia", "box"),
+            "selection_state": ("none", "caret:0:0:p:d"),
+            "is_password": False,
+            "is_read_only": False,
+        },
+    }
+    _wire_window_probe_env(monkeypatch, lambda: browser_lag, [])
+
+    def lagging_caret(ch, so_far):
+        seen = max(0, len(so_far) - 2)
+        browser_lag["probe"]["selection_state"] = ("none", f"caret:{seen}:{seen}:p:d")
+
+    si_lag = wire_fake_send_input(monkeypatch, on_batch=lagging_caret)
+    ok_lag, info_lag = tool_lag._deliver_now_result("Hello async world!", 500, "dictation", dest=tool_lag._front_window())
+    assert ok_lag is True and info_lag is None
+    assert si_lag.text() == "Hello async world!"
+
+
+def test_recheck_3_teach_recopy_checks_probe_preserves_nontext_and_warns_on_restore_failure(monkeypatch, isolated_env):
+    # Case A: Same-PID single unrelated copy BEFORE first sample must NOT be overwritten by restore,
+    # both via commands.selected_text(expected_probe=...) AND via tool._selection_problem(...)!
+    cb = FakeClipboard({13: "Existing clipboard"}, owner_pid=100)
+    wire_fake_clipboard(monkeypatch, cb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    monkeypatch.setattr(commands.time, "sleep", lambda s: None)
+
+    class SingleWrongCopyKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb.data = {13: "Unrelated copy from same PID"}
+            cb.seq += 1
+
+    monkeypatch.setattr(commands.keyboard, "Controller", SingleWrongCopyKb)
+    expected_id = commands.selection_identity("kubernets")
+    st = {}
+    got = commands.selected_text(cb.open, vt.save_clipboard, vt.restore_clipboard, target_pid=100, expected_probe=expected_id, status=st)
+    assert got == ""
+    assert st.get("competing") is True
+    assert cb.data == {13: "Unrelated copy from same PID"}, "Must never overwrite single same-PID unrelated copy"
+
+    # Full _selection_problem path (without mocking _recopy_selection!) must forward expected_probe:
+    tool = make_tool(monkeypatch)
+    ctx = verified_win(selection_state=("selected", "0:9:kubernets")) | {
+        "selection": "kubernets",
+        "selection_id": expected_id,
+        "selection_probe_id": expected_id,
+    }
+    now = verified_win(selection_state=("selected", "0:9:kubernets"))
+    prob = tool._selection_problem(ctx, now, recopy=True)
+    assert prob in ("changed", "unchecked")
+    assert cb.data == {13: "Unrelated copy from same PID"}
+
+    # Case B: Same-PID non-text copy even when expected_probe is None (e.g. initial capture) must stay untouched!
+    cb_bmp = FakeClipboard({13: "Existing"}, owner_pid=100)
+    wire_fake_clipboard(monkeypatch, cb_bmp)
+
+    class NonTextSamePidKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_bmp.data = {2: 777111}
+            cb_bmp.seq += 1
+
+    monkeypatch.setattr(commands.keyboard, "Controller", NonTextSamePidKb)
+    st_bmp = {}
+    got_bmp = commands.selected_text(cb_bmp.open, vt.save_clipboard, vt.restore_clipboard, target_pid=100, expected_probe=None, status=st_bmp)
+    assert got_bmp == ""
+    assert st_bmp.get("competing") is True
+    assert cb_bmp.data == {2: 777111}, "Must NEVER restore old text over same-PID non-text copy!"
+
+    # Case C: Failed final recopy restore aborts replacement and warns with Copy!
+    cb_lock = FakeClipboard({13: "Earlier clip"}, owner_pid=100)
+    wire_fake_clipboard(monkeypatch, cb_lock)
+
+    class RightCopyFailRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_lock.data = {13: "kubernets"}
+            cb_lock.seq += 1
+            # Fail the final restore OpenClipboard (beyond _open_clipboard's 21 retries) inside selected_text!
+            cb_lock.open_errors = [None, None] + [OSError("restore locked")] * 30
+
+    monkeypatch.setattr(commands.keyboard, "Controller", RightCopyFailRestoreKb)
+    monkeypatch.setattr(vt, "bring_to_front", lambda hwnd, tries=10: True)
+    tool2 = make_tool(monkeypatch)
+    ctx_ok = verified_win(selection_state=("selected", "0:9:kubernets")) | {
+        "selection": "kubernets",
+        "selection_id": expected_id,
+        "selection_probe_id": expected_id,
+    }
+    monkeypatch.setattr(tool2, "_front_window", lambda: verified_win(selection_state=("selected", "0:9:kubernets")))
+    tool2._learn_typed("kubernets", "Kubernetes", 10, "kubernets", context=ctx_ok)
+    assert tool2._last_restore_failed is not None
+    assert tool2.cards
+    title, body, _ = tool2.cards[-1]
+    assert "restore" in title.lower() or "clipboard wasn't restored" in body.lower() or "put your earlier clipboard back" in body.lower()
+    assert "Copy" in button_map(tool2.cards[-1])
+
+
+def test_recheck_4_atomic_copy_and_isolated_history_recovery_cards(monkeypatch):
+    # Case A: set_clipboard_text uses ONE open lock; never empties bitmap or delayed clipboard!
+    for uncopyable_cb in (
+        FakeClipboard({2: 444555}),
+        FakeClipboard({0xC100: b"delayed"}),
+    ):
+        if 0xC100 in uncopyable_cb.data:
+            uncopyable_cb.fail_formats_on_get = {0xC100}
+        wire_fake_clipboard(monkeypatch, uncopyable_cb)
+        before_data = dict(uncopyable_cb.data)
+        assert vt.set_clipboard_text("Unsaved recovery words") is False
+        assert uncopyable_cb.empty_calls == 0
+        assert uncopyable_cb.data == before_data
+
+    # Also verify single open lock (no competing copy window between snapshot and replace):
+    cb_single = FakeClipboard({13: "Prior text"})
+    wire_fake_clipboard(monkeypatch, cb_single)
+    orig_open = cb_single.open
+    open_count = {"n": 0}
+
+    def count_open():
+        open_count["n"] += 1
+        return orig_open()
+
+    monkeypatch.setattr(cb_single, "open", count_open)
+    monkeypatch.setattr(vt.win32clipboard, "OpenClipboard", count_open)
+    monkeypatch.setattr(vt.win32clipboard, "SetClipboardText", lambda *a: (_ for _ in ()).throw(OSError("write failed")))
+    assert vt.set_clipboard_text("Should rollback") is False
+    assert open_count["n"] == 1, "Snapshot + replace + rollback MUST happen under a single clipboard lock"
+    assert cb_single.data == {13: "Prior text"}
+
+    # Case B: Successful paste + failed History + DELAYED async restore failure retains Copy + History notice!
+    cb_async = FakeClipboard({13: "Original async"})
+    wire_fake_clipboard(monkeypatch, cb_async)
+    monkeypatch.setattr(light_files, "append_history", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.01,))
+    real_sleep = time.sleep
+    monkeypatch.setattr(vt.time, "sleep", lambda s: real_sleep(0.002) if s < 0.1 else None)
+
+    class LockRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_async.open_errors = [OSError("locked")] * 80
+
+    monkeypatch.setattr(vt.keyboard, "Controller", LockRestoreKb)
+    tool = make_tool(monkeypatch)
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win(selection_state=("none", "caret:0:0:init:init")))
+    tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+    run_jobs(tool)
+    assert vt.wait_pending_restores(timeout=1.0) is False
+    assert tool.cards
+    last_title, last_body, _ = tool.cards[-1]
+    assert "clipboard wasn't restored" in last_title.lower()
+    assert "history" in last_body.lower(), f"Lost History failure info after _dictate cleanup: {last_body!r}"
+    assert "Copy" in button_map(tool.cards[-1]), "Must KEEP Copy button on async restore failure when History failed!"
+
+    # Case C: Successful paste + failed History + IMMEDIATE sync restore failure retains Copy + History notice!
+    cb_sync = FakeClipboard({13: "Original sync"})
+    wire_fake_clipboard(monkeypatch, cb_sync)
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", ())
+
+    class SyncLockRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_sync.open_errors = [OSError("locked")] * 80
+
+    monkeypatch.setattr(vt.keyboard, "Controller", SyncLockRestoreKb)
+    tool_sync = make_tool(monkeypatch)
+    monkeypatch.setattr(tool_sync, "_front_window", lambda: verified_win(selection_state=("none", "caret:0:0:init:init")))
+    tool_sync._handle("trigger", tool_sync.triggers[ALT], True, 1.0)
+    tool_sync._handle("trigger", tool_sync.triggers[ALT], False, 2.0)
+    run_jobs(tool_sync)
+    assert tool_sync.cards
+    sync_title, sync_body, _ = tool_sync.cards[-1]
+    assert "Copy" in button_map(tool_sync.cards[-1]), f"Must retain Copy on immediate restore failure: {sync_title} / {sync_body}"
+    assert "history" in sync_body.lower()
+
+    # Case D: Late _on_restore_failed from Dictation 1 MUST NOT overwrite Dictation 2's active Copy card!
+    tool_iso = make_tool(monkeypatch)
+    cb_iso = FakeClipboard({13: "Orig"})
+    wire_fake_clipboard(monkeypatch, cb_iso)
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.04,))
+    monkeypatch.setattr(light_files, "append_history", lambda *a, **k: None)
+
+    class FailFirstRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_iso.open_errors = [OSError("locked")] * 80
+
+    monkeypatch.setattr(vt.keyboard, "Controller", FailFirstRestoreKb)
+    monkeypatch.setattr(tool_iso, "_front_window", lambda: verified_win(hwnd=10, selection_state=("none", "caret:0:0:init:init")))
+    ok1, _ = tool_iso._deliver_now_result("First dictated words", 10, "dictation", dest=verified_win(hwnd=10, selection_state=("none", "caret:0:0:init:init")))
+    assert ok1 is True
+    # Job 2 gets blocked by window switch and puts up its Recovery Copy card:
+    monkeypatch.setattr(tool_iso, "_front_window", lambda: verified_win(hwnd=99, selection_state=("none", "caret:0:0:init:init")))
+    ok2, _ = tool_iso._deliver_now_result("Second unsaved words", 10, "dictation", dest=verified_win(hwnd=10, selection_state=("none", "caret:0:0:init:init")))
+    assert ok2 is False
+    cards_before_late_fail = len(tool_iso.cards)
+    assert "Copy" in button_map(tool_iso.cards[-1])
+    assert vt.wait_pending_restores(timeout=1.0) is False
+    assert len(tool_iso.cards) == cards_before_late_fail, "Late restore fail from Job 1 must NEVER replace Job 2's active Copy card!"
+
+
+def _extract_stop_matcher_ps(file_name):
+    """Extract the exact PowerShell process-matching code from Stop Chirpy.cmd, setup.ps1, chirpy.iss, or uninstall.ps1."""
+    if file_name == "uninstall.ps1":
+        text = UNINSTALL_PS1_PATH.read_text(encoding="utf-8")
+        m = re.search(r"(function Get-OwnedChirpyProcesses.*?\n\})\r?\n", text, re.DOTALL)
+        assert m, "Get-OwnedChirpyProcesses missing in uninstall.ps1"
+        return m.group(1) + "\nfunction Invoke-Check($d) { return @(Get-OwnedChirpyProcesses $d) }\n"
+    if file_name == "setup.ps1":
+        text = (INSTALLER_DIR / "setup.ps1").read_text(encoding="utf-8")
+        m = re.search(r"(function Get-OwnedChirpy\(.*?\n\})\r?\n", text, re.DOTALL)
+        assert m, "Get-OwnedChirpy missing in setup.ps1"
+        return m.group(1) + "\nfunction Invoke-Check($d) { return @(Get-OwnedChirpy @($d)) }\n"
+    if file_name == "Stop Chirpy.cmd":
+        text = (APP_DIR / "Stop Chirpy.cmd").read_text(encoding="utf-8")
+        m = re.search(r'-Command\s+"(.+?)"\s*\r?\nif errorlevel', text, re.DOTALL)
+        assert m, "PowerShell command missing in Stop Chirpy.cmd"
+        ps = m.group(1).replace('""', '"')
+        ps = ps.split("; $matched = @(Get-Chirpy)")[0]
+        return ps + "\nfunction Invoke-Check($d) { $script:here = [IO.Path]::GetFullPath($d.TrimEnd('\\')); return @(Get-Chirpy) }\n"
+    if file_name == "chirpy.iss":
+        text = ISS_PATH.read_text(encoding="utf-8")
+        m = re.search(r"'-NoProfile -Command \"(.+?)\"'\s*,", text, re.DOTALL)
+        assert m, "PowerShell command missing in chirpy.iss"
+        ps = m.group(1).replace("''", "'").replace('""', '"')
+        ps = ps.split("; $matched = @(Get-Chirpy)")[0]
+        return ps + "\nfunction Invoke-Check($d) { $script:here = [IO.Path]::GetFullPath($d.TrimEnd('\\')); return @(Get-Chirpy) }\n"
+    raise ValueError(file_name)
+
+
+def test_recheck_5_process_ownership_parses_canonical_script_argument(tmp_path):
+    install_dir = tmp_path / "Chirpy"
+    other_dir = tmp_path / "Other"
+    py_dir = install_dir / "python"
+    py_dir.mkdir(parents=True)
+    other_dir.mkdir(parents=True)
+    pyw = str(py_dir / "pythonw.exe")
+    py = str(py_dir / "python.exe")
+
+    cases = [
+        # Real installed launchers:
+        (101, "pythonw.exe", pyw, f'"{pyw}" -s -E "{install_dir / "voicetool.py"}" --settings', True),
+        (102, "python.exe", py, f'"{py}" -u "{install_dir / "light_start.py"}"', True),
+        (103, "pythonw.exe", pyw, f'"{pyw}" -s -E "voicetool.py"', True),
+        # Counterexample 1: different script in same runtime passing voicetool.py as a file argument!
+        (201, "python.exe", py, f'"{py}" -s "{install_dir / "tools" / "inspect.py"}" "{install_dir / "voicetool.py"}"', False),
+        (202, "python.exe", py, f'"{py}" "D:\\scripts\\backup.py" voicetool.py', False),
+        # Counterexample 2: voicetool.py in another directory using this runtime!
+        (203, "python.exe", py, f'"{py}" -s "{other_dir / "voicetool.py"}"', False),
+        # Counterexample 3: inline -c code referencing voicetool.py!
+        (204, "python.exe", py, f'"{py}" -c "print(\'voicetool.py\')"', False),
+    ]
+    cim_rows = ",\n        ".join(
+        "[PSCustomObject]@{{ Name = '{n}'; ProcessId = {pid}; ExecutablePath = '{e}'; CommandLine = '{c}' }}".format(
+            n=n, pid=pid, e=exe.replace("'", "''"), c=cmd.replace("'", "''")
+        )
+        for pid, n, exe, cmd, _ in cases
+    )
+    expected_pids = [pid for pid, _, _, _, want in cases if want]
+
+    for fname in ("Stop Chirpy.cmd", "setup.ps1", "chirpy.iss", "uninstall.ps1"):
+        fn_block = _extract_stop_matcher_ps(fname)
+        probe = tmp_path / f"check_{fname.replace(' ', '_').replace('.', '_')}.ps1"
+        probe.write_text(
+            f"""
+$ErrorActionPreference = 'Stop'
+$env:CHIRPY_FOLDER = '{str(install_dir).replace("'", "''")}'
+function Get-CimInstance {{
+    param($ClassName)
+    return @(
+        {cim_rows}
+    )
+}}
+{fn_block}
+$got = @(Invoke-Check '{str(install_dir).replace("'", "''")}' | ForEach-Object {{ $_.ProcessId }})
+ConvertTo-Json -InputObject $got -Compress
+""",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(probe)],
+            capture_output=True, text=True,
+        )
+        assert res.returncode == 0, f"{fname}: {res.stdout}\n{res.stderr}"
+        got_pids = json.loads(res.stdout.strip())
+        assert got_pids == expected_pids, f"{fname} returned {got_pids!r}, expected {expected_pids!r}"
+
+
+def test_recheck_6_build_derived_pyc_and_zip_root_docs_and_manifest_retention(tmp_path):
+    sys.path.insert(0, str(BASE_DIR / "tools"))
+    try:
+        import build_package
+    finally:
+        sys.path.pop(0)
+
+    # Synthetic mini Python 3.13 runtime + model (only Lib/site-packages layout tested locally):
+    fake_rt = tmp_path / "rt"
+    fake_model = tmp_path / "model"
+    out_dir = tmp_path / "pkg_out"
+    (fake_rt / "Lib" / "site-packages" / "webview" / "sub").mkdir(parents=True)
+    (fake_rt / "Lib" / "json").mkdir(parents=True)
+    for name in ("python.exe", "pythonw.exe", *build_package.VC_DLLS):
+        (fake_rt / name).write_bytes(b"bin")
+    (fake_rt / "Lib" / "site-packages" / "sitecustomize.py").write_text("# sc\n", encoding="utf-8")
+    (fake_rt / "Lib" / "site-packages" / "webview" / "__init__.py").write_text("# wv\n", encoding="utf-8")
+    (fake_rt / "Lib" / "site-packages" / "webview" / "sub" / "helper.py").write_text("# h\n", encoding="utf-8")
+    (fake_rt / "Lib" / "json" / "__init__.py").write_text("# json\n", encoding="utf-8")
+    (fake_rt / "tcl").mkdir()
+    (fake_rt / "tcl" / "init.tcl").write_text("# tcl\n", encoding="utf-8")
+    fake_model.mkdir()
+    for mf in build_package.MODEL_FILES:
+        (fake_model / mf).write_text("m", encoding="utf-8")
+
+    # Monkeypatch check_runtime so synthetic runtime doesn't execute python.exe:
+    orig_check = build_package.check_runtime
+    build_package.check_runtime = lambda rt: None
+    try:
+        pkg = build_package.build(fake_rt, fake_model, out_dir, "deadbeef", "1.1.1")
+    finally:
+        build_package.check_runtime = orig_check
+
+    # Case A: build_package emits exact build-derived .pyc inventory (chirpy-owned-pyc.iss) used by chirpy.iss!
+    iss_pyc = out_dir / "chirpy-owned-pyc.iss"
+    assert iss_pyc.is_file(), "build_package.py must generate build-derived chirpy-owned-pyc.iss"
+    pyc_code = iss_pyc.read_text(encoding="utf-8")
+    assert "python\\lib\\site-packages\\webview\\sub\\__pycache__" in pyc_code.lower()
+    assert "|python\\tcl|" in pyc_code.lower()
+    assert "helper" in pyc_code.lower()
+    assert "voicetool" in pyc_code.lower()
+    assert "|personal|" not in pyc_code.lower() and "|custom|" not in pyc_code.lower()
+    iss_text = ISS_PATH.read_text(encoding="utf-8")
+    assert "chirpy-owned-pyc.iss" in iss_text
+    assert "IsBuildOwnedPycFile(" in iss_text
+    assert "parakeet-tdt-0.6b-v2" in iss_text
+    assert ".cpython-313." in iss_text
+
+    # Case B: ZIP manifest includes all three root doc files and uninstall.ps1 removes them cleanly on Delete!
+    manifest_text = (pkg / "chirpy-owned.tsv").read_text(encoding="utf-8")
+    manifest_entries = {line.split("\t")[0] for line in manifest_text.splitlines() if "\t" in line}
+    for root_doc in ("LICENSE.txt", "THIRD-PARTY-NOTICES.md", "README.txt"):
+        assert root_doc in manifest_entries, f"Missing {root_doc} in build_package.py manifest!"
+
+    app_dir = tmp_path / "ChirpyZipClean"
+    temp_dir = tmp_path / "Temp"
+    appdata_dir = tmp_path / "AppData"
+    temp_dir.mkdir()
+    shutil.copytree(pkg / "app", app_dir, ignore=shutil.ignore_patterns("FILES.sha256"))
+    shutil.copytree(pkg / "python", app_dir / "python")
+    shutil.copytree(pkg / "models", app_dir / "models")
+    shutil.copy2(pkg / "uninstall.ps1", app_dir / "uninstall.ps1")
+    shutil.copy2(pkg / "chirpy-owned.tsv", app_dir / ".chirpy-owned.tsv")
+    for root_doc in ("LICENSE.txt", "THIRD-PARTY-NOTICES.md", "README.txt"):
+        shutil.copy2(pkg / root_doc, app_dir / root_doc)
+    (app_dir / "Uninstall Chirpy.cmd").write_text("@echo off\n", encoding="utf-8")
+    (app_dir / ".voicetool-light-from-daily").write_text((pkg / "VERSION.txt").read_text(encoding="utf-8"), encoding="utf-8")
+    # Unrelated orphan .pyc files in Lib and nested site-packages MUST survive!
+    lib_orphan = app_dir / "python" / "Lib" / "__pycache__" / "personal.cpython-313.pyc"
+    lib_orphan.parent.mkdir(parents=True, exist_ok=True)
+    lib_orphan.write_bytes(b"keep-lib-orphan")
+    nested_orphan = app_dir / "python" / "Lib" / "site-packages" / "webview" / "sub" / "__pycache__" / "custom.cpython-313.pyc"
+    nested_orphan.parent.mkdir(parents=True, exist_ok=True)
+    nested_orphan.write_bytes(b"keep-nested-orphan")
+
+    # Separate fully clean package dir without user orphans -> must remove completely!
+    clean_app_dir = tmp_path / "ChirpyZipOnlyOwned"
+    shutil.copytree(app_dir, clean_app_dir)
+    shutil.rmtree(clean_app_dir / "python" / "Lib" / "__pycache__")
+    shutil.rmtree(clean_app_dir / "python" / "Lib" / "site-packages" / "webview" / "sub" / "__pycache__")
+
+    rc_clean, out_clean, _ = _run_real_uninstall_ps1(tmp_path, clean_app_dir, temp_dir, appdata_dir)
+    assert rc_clean == 0, out_clean
+    assert not clean_app_dir.exists(), "Clean ZIP install must be completely removed including shipped root docs"
+
+    # Package with orphan .pyc -> orphan .pyc files survive while owned files/docs/marker are removed cleanly!
+    rc_orphan, out_orphan, _ = _run_real_uninstall_ps1(tmp_path, app_dir, temp_dir, appdata_dir)
+    assert rc_orphan == 0, out_orphan
+    assert lib_orphan.read_bytes() == b"keep-lib-orphan"
+    assert nested_orphan.read_bytes() == b"keep-nested-orphan"
+    for doc in ("LICENSE.txt", "THIRD-PARTY-NOTICES.md", "README.txt", ".voicetool-light-from-daily"):
+        assert not (app_dir / doc).exists()
+
+    # Case C: uninstall.ps1 deletes .chirpy-owned.tsv strictly AFTER cmd/script/marker so failure keeps manifest!
+    un_text = UNINSTALL_PS1_PATH.read_text(encoding="utf-8")
+    idx_cmd = un_text.index("Remove-OwnedFile $dir $cmdPath")
+    idx_script = un_text.index("Remove-OwnedFile $dir $scriptPath")
+    idx_marker = un_text.index("Remove-OwnedFile $dir $markerPath")
+    idx_manifest = un_text.index("Remove-OwnedFile $dir $manifestPath")
+    assert max(idx_cmd, idx_script, idx_marker) < idx_manifest, (
+        "Must delete .chirpy-owned.tsv AFTER retry script and marker so actual cleanup failure preserves inventory!"
+    )
+
+
+def test_rc4b_r2_inno_uninstall_lifecycle_handles_consent_locks_marker_and_logging():
+    iss = ISS_PATH.read_text(encoding="utf-8")
+    # 1. Documented InitializeUninstall must pre-check silently requested /DELETEDATA locks BEFORE unins000.dat is wiped,
+    # without deleting any file prior to consent!
+    assert "function InitializeUninstall" in iss
+    init_block = iss.split("function InitializeUninstall")[1].split("procedure CurUninstallStepChanged")[0]
+    assert "CreateFileW" in iss
+    assert "HasSwitch('/DELETEDATA')" in init_block and "UninstallSilent" in init_block
+    assert "DeleteFile(" not in init_block and "TryDeleteOwnedFile(" not in init_block, (
+        "Must NEVER perform destructive deletes inside InitializeUninstall before consent!"
+    )
+
+    # 2. Consented user-data removal must execute inside usUninstall (AFTER AskDeleteData consent,
+    # BEFORE Inno removes unins000.dat and signals Phase 1 done) and log nonsecret outcomes!
+    us_uninst = iss.split("if CurUninstallStep = usUninstall then")[1].split("if CurUninstallStep = usPostUninstall then")[0]
+    us_post = iss.split("if CurUninstallStep = usPostUninstall then")[1]
+    assert "AskDeleteData" in us_uninst
+    assert "DeleteOwnedDataAndGenerated" in us_uninst
+    assert "Log(" in us_uninst
+    assert "DeleteOwnedDataAndGenerated" not in us_post, "Must NOT defer consented data deletion to usPostUninstall"
+
+    # 3. Preserve Marker on Keep OR if leftovers/unknown caches remain in Dir so reinstall FolderIsFine passes!
+    assert "OnlyMarkerOrEmpty(" in iss
+    assert "OnlyMarkerOrEmpty(Dir, Marker)" in us_post
+    assert "FolderIsFine" in iss
+
+
+def test_rc4b_r3_bounded_uia_window_probe_handles_long_doc_and_aborts_on_lost_caret(monkeypatch):
+    # Case A: 100,000-char long document using move_endpoint_by_unit must NEVER call unbounded get_text(-1)
+    # and must complete asynchronous UIA Unicode typing cleanly while aborting immediately on external drift!
+    left_part = "X" * 50000
+    right_part = "Y" * 50000
+    doc_state = {"text": left_part + right_part, "caret": 50000, "get_calls": []}
+
+    class FakeBoundedUiaRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+
+        def clone(self):
+            return FakeBoundedUiaRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            if end_id == 0:
+                new_pos = max(0, min(len(doc_state["text"]), self.s + int(count)))
+                delta = new_pos - self.s
+                self.s = new_pos
+                return delta
+            new_pos = max(0, min(len(doc_state["text"]), self.e + int(count)))
+            delta = new_pos - self.e
+            self.e = new_pos
+            return delta
+
+        def get_text(self, max_len):
+            doc_state["get_calls"].append(int(max_len))
+            assert max_len > 0 and max_len <= 1024, f"Unbounded UIA get_text call: {max_len}"
+            seg = doc_state["text"][self.s:self.e]
+            return seg[:max_len]
+
+        def release(self):
+            pass
+
+    snap = commands._query_uia_focus_from_objs(
+        runtime_id=("uia", "long-doc"),
+        is_password=False,
+        is_read_only=False,
+        get_doc_range=lambda: FakeBoundedUiaRange(0, len(doc_state["text"])),
+        get_sel_ranges=lambda: [FakeBoundedUiaRange(doc_state["caret"], doc_state["caret"])],
+    )
+    assert snap["selection_state"][0] == "none" and snap["selection_state"][1].startswith("window:")
+    assert snap.get("caret_window") == (doc_state["text"][50000 - 512:50000], doc_state["text"][50000:50256])
+    assert doc_state["get_calls"] and max(doc_state["get_calls"]) <= 513
+
+    # Also verify non-unit FakeTextRange exceeding _UIA_MAX_RAW_CHARS fails closed rather than unbounded get_text(-1):
+    class RawOverCapRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+        def clone(self):
+            return RawOverCapRange(self.s, self.e)
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+        def get_text(self, max_len):
+            assert max_len > 0, "Must never call get_text(-1) unboundedly"
+            return "Z" * (max_len + 1) if max_len > 0 else "Z"
+
+    over_cap = commands._query_uia_focus_from_objs(
+        runtime_id=("uia", "raw"),
+        is_password=False,
+        is_read_only=False,
+        get_doc_range=lambda: RawOverCapRange(0, 50000),
+        get_sel_ranges=lambda: [RawOverCapRange(25000, 25000)],
+    )
+    assert over_cap["selection_state"] == ("unreadable", None)
+
+    # Wire live VoiceTool Unicode fallback typing into the 100k-char document with 2-char UIA async lag!
+    cb = FakeClipboard({2: 999111})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool = make_tool(monkeypatch)
+    browser = {
+        "hwnd": 500,
+        "app_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "title": "Long Doc - Chrome",
+        "focus": 505,
+        "pid": 300,
+    }
+    monkeypatch.setattr(commands.win32gui, "GetForegroundWindow", lambda: browser["hwnd"])
+    monkeypatch.setattr(commands.win32gui, "GetWindowText", lambda h: browser["title"])
+    monkeypatch.setattr(commands.win32process, "GetWindowThreadProcessId", lambda h: (1, browser["pid"]))
+    monkeypatch.setattr(commands.win32api, "OpenProcess", lambda *a: 123)
+    monkeypatch.setattr(commands.win32process, "GetModuleFileNameEx", lambda *a: browser["app_path"])
+    monkeypatch.setattr(commands, "focus_control", lambda h: browser["focus"])
+    monkeypatch.setattr(
+        commands,
+        "probe_field",
+        lambda focus_hwnd=0: commands._query_uia_focus_from_objs(
+            runtime_id=("uia", "long-doc"),
+            is_password=False,
+            is_read_only=False,
+            get_doc_range=lambda: FakeBoundedUiaRange(0, len(doc_state["text"])),
+            get_sel_ranges=lambda: [FakeBoundedUiaRange(doc_state["caret"], doc_state["caret"])],
+        ),
+    )
+
+    def apply_lagged(ch, so_far):
+        # Model real Windows SendInput / AXTree IPC lag: typed chars take ~2 batches to commit into UIA.
+        if len(so_far) > 2:
+            commit_ch = so_far[-3]
+            pos = doc_state["caret"]
+            doc_state["text"] = doc_state["text"][:pos] + commit_ch + doc_state["text"][pos:]
+            doc_state["caret"] = pos + 1
+
+    si = wire_fake_send_input(monkeypatch, on_batch=apply_lagged)
+    dest = tool._front_window()
+    ok, card_info = tool._deliver_now_result("Hello huge doc!", 500, "dictation", dest=dest)
+    assert ok is True and card_info is None
+    assert si.text() == "Hello huge doc!"
+
+    # Case B: External jump/lost position mid-typing inside the 100k doc aborts cleanly with Copy!
+    doc_state["text"] = left_part + right_part
+    doc_state["caret"] = 50000
+    dest2 = tool._front_window()
+    copied = []
+    monkeypatch.setattr(vt, "set_clipboard_text", lambda txt: copied.append(txt))
+
+    def jump_after_first(ch, so_far):
+        if len(so_far) == 1:
+            doc_state["text"] = doc_state["text"][:50000] + ch + doc_state["text"][50000:]
+            doc_state["caret"] = 50001
+        else:
+            doc_state["caret"] = 100  # User clicked elsewhere in the huge doc!
+
+    si2 = wire_fake_send_input(monkeypatch, on_batch=jump_after_first)
+    ok2, info2 = tool._deliver_now_result("Aborted dictation", 500, "dictation", dest=dest2)
+    assert ok2 is False and info2 and info2[0] == "Cleaned text ready"
+    assert len(si2.text()) <= 2
+    assert tool.cards and "Copy" in button_map(tool.cards[-1])
+
+
+def test_rc4b_stop_latch_quits_when_signaled_during_startup(monkeypatch):
+    import queue
+
+    class FakeEvent:
+        def __init__(self, initial=False):
+            self.set_flag = threading.Event()
+            if initial:
+                self.set_flag.set()
+
+    events = []
+    stop_ev_ref = []
+    quit_calls = []
+
+    monkeypatch.setattr(vt, "hide_console_windows", lambda: None)
+    monkeypatch.setattr(vt.screen_layout, "make_dpi_aware", lambda: None)
+    monkeypatch.setattr(vt, "daily_running", lambda: False)
+    monkeypatch.setattr(vt, "_open_log", lambda: None)
+    monkeypatch.setattr(vt, "_start_settings", lambda: None)
+    monkeypatch.setattr(vt.win32event, "CreateMutex", lambda *a: 1)
+    monkeypatch.setattr(vt.win32api, "GetLastError", lambda: 0)
+
+    def fake_create_event(sa, manual, init, name):
+        ev = FakeEvent(init)
+        events.append((name, ev))
+        if "Chirpy-Stop-" in name:
+            stop_ev_ref.append(ev)
+        return ev
+
+    def fake_wait(ev, ms):
+        if isinstance(ev, FakeEvent):
+            ev.set_flag.wait()
+        else:
+            threading.Event().wait(5.0)
+        return 0
+
+    monkeypatch.setattr(vt.win32event, "CreateEvent", fake_create_event)
+    monkeypatch.setattr(vt.win32event, "WaitForSingleObject", fake_wait)
+
+    class DelayedVoiceTool:
+        def __init__(self, *a, **k):
+            # Signal Local\Chirpy-Stop-* BEFORE VoiceTool finishes constructing (tool is still None in main)!
+            stop_ev_ref[0].set_flag.set()
+            time.sleep(0.05)
+            self.ui = queue.Queue()
+            self.test_mode = False
+
+        def _quit(self):
+            quit_calls.append("quit")
+
+        def _open_app(self):
+            quit_calls.append("open")
+
+        def run(self, hardware=True):
+            # Drain ui queue once as mainloop would:
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and not quit_calls:
+                try:
+                    self.ui.get(timeout=0.05)()
+                except queue.Empty:
+                    pass
+
+    monkeypatch.setattr(vt, "VoiceTool", DelayedVoiceTool)
+    vt.main()
+    assert "quit" in quit_calls, "Stop signal during VoiceTool initialization must latch and invoke tool._quit!"

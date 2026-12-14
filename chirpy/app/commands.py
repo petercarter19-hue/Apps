@@ -26,6 +26,9 @@ NO_COPY_APPS = {"windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", 
                 "alacritty.exe", "mintty.exe", "code.exe", "cursor.exe", "putty.exe", "openconsole.exe"}
 
 SELECTION_LIMIT = 12000
+_UIA_CARET_LEFT = 512
+_UIA_CARET_RIGHT = 256
+_UIA_MAX_RAW_CHARS = 16384
 
 _SMTO_ABORTIFHUNG = 0x0002
 _SMTO_BLOCK = 0x0001
@@ -170,6 +173,13 @@ class _ComTextRange:
             raise RuntimeError("CompareEndpoints failed")
         return int(res.value)
 
+    def move_endpoint_by_unit(self, end_id, unit, count):
+        moved = ctypes.c_int(0)
+        fn = _com_vtable_fn(self.ptr, 14, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int))
+        if int(fn(self.ptr, int(end_id), int(unit), int(count), ctypes.byref(moved))) != 0:
+            raise RuntimeError("MoveEndpointByUnit failed")
+        return int(moved.value)
+
     def move_endpoint_by_range(self, end_id, target, target_end):
         fn = _com_vtable_fn(self.ptr, 15, ctypes.c_long, ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
         if int(fn(self.ptr, end_id, target.ptr, target_end)) != 0:
@@ -192,6 +202,33 @@ def _short_u16_hash(text):
     return len(raw) // 2, hashlib.sha256(raw).hexdigest()[:12]
 
 
+def _read_bounded_window_side(rng, is_left):
+    clone = rng.clone()
+    if clone is None:
+        return None
+    try:
+        limit = _UIA_CARET_LEFT if is_left else _UIA_CARET_RIGHT
+        if is_left:
+            clone.move_endpoint_by_range(1, rng, 0)
+            moved = clone.move_endpoint_by_unit(0, 0, -(limit + 1))
+            if moved < -limit:
+                clone.move_endpoint_by_unit(0, 0, 1)
+        else:
+            clone.move_endpoint_by_range(0, rng, 1)
+            moved = clone.move_endpoint_by_unit(1, 0, limit + 1)
+            if moved > limit:
+                clone.move_endpoint_by_unit(1, 0, -1)
+        txt = clone.get_text(limit + 1)
+        if txt is None or len(txt) > limit:
+            return None
+        return moved, txt
+    except Exception:
+        return None
+    finally:
+        if hasattr(clone, "release"):
+            clone.release()
+
+
 def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=None, get_doc_range=None, get_sel_ranges=None):
     """Build verified UIA field identity, editability, caret offset, and full range selection state."""
     out = {}
@@ -212,27 +249,7 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
     if ranges is None:
         return out
     if len(ranges) <= 0:
-        if get_doc_range is not None and not out.get("is_password"):
-            try:
-                doc_rng = get_doc_range()
-            except Exception:
-                doc_rng = None
-            if doc_rng is not None:
-                try:
-                    doc_txt = doc_rng.get_text(-1)
-                    if doc_txt is None:
-                        out["selection_state"] = ("unreadable", None)
-                    else:
-                        doc_len, doc_hash = _short_u16_hash(doc_txt)
-                        out["selection_state"] = ("none", f"doc:0:{doc_len}:empty:{doc_hash}")
-                    return out
-                except Exception:
-                    out["selection_state"] = ("unreadable", None)
-                    return out
-                finally:
-                    if hasattr(doc_rng, "release"):
-                        doc_rng.release()
-        out["selection_state"] = ("none", None)
+        out["selection_state"] = ("none", None) if out.get("is_password") else ("unreadable", None)
         return out
 
     doc_rng = None
@@ -260,24 +277,36 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                 if out.get("is_password"):
                     sigs.append(None)
                     continue
-                txt = rng.get_text(-1)
-                if txt is None or doc_rng is None:
+                txt = rng.get_text(_UIA_MAX_RAW_CHARS + 1)
+                if txt is None or len(txt) > _UIA_MAX_RAW_CHARS:
                     sigs.append(None)
                     continue
-                prefix_rng = doc_rng.clone()
-                if prefix_rng is None:
-                    sigs.append(None)
-                    continue
-                try:
-                    prefix_rng.move_endpoint_by_range(1, rng, 0)
-                    prefix_txt = prefix_rng.get_text(-1)
-                finally:
-                    if hasattr(prefix_rng, "release"):
-                        prefix_rng.release()
-                if prefix_txt is None:
-                    sigs.append(None)
-                    continue
-                lo, p_hash = _short_u16_hash(prefix_txt)
+                if hasattr(rng, "move_endpoint_by_unit"):
+                    left_win = _read_bounded_window_side(rng, is_left=True)
+                    if left_win is None:
+                        sigs.append(None)
+                        continue
+                    moved_back, prefix_txt = left_win
+                    _, p_hash = _short_u16_hash(prefix_txt)
+                    lo = abs(moved_back) if abs(moved_back) <= _UIA_CARET_LEFT else f"w{abs(moved_back)}"
+                else:
+                    if doc_rng is None:
+                        sigs.append(None)
+                        continue
+                    prefix_rng = doc_rng.clone()
+                    if prefix_rng is None:
+                        sigs.append(None)
+                        continue
+                    try:
+                        prefix_rng.move_endpoint_by_range(1, rng, 0)
+                        prefix_txt = prefix_rng.get_text(_UIA_MAX_RAW_CHARS + 1)
+                    finally:
+                        if hasattr(prefix_rng, "release"):
+                            prefix_rng.release()
+                    if prefix_txt is None or len(prefix_txt) > _UIA_MAX_RAW_CHARS:
+                        sigs.append(None)
+                        continue
+                    lo, p_hash = _short_u16_hash(prefix_txt)
                 sel_u16 = len(txt.encode("utf-16-le", "surrogatepass")) // 2
                 sel_id = selection_identity(txt)
                 sigs.append(f"{lo}:{lo + sel_u16}:{p_hash}:{sel_id}")
@@ -290,6 +319,26 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
         elif not nonempty:
             if out.get("is_password"):
                 out["selection_state"] = ("none", None)
+            elif first_collapsed is not None and hasattr(first_collapsed, "move_endpoint_by_unit"):
+                left_win = _read_bounded_window_side(first_collapsed, is_left=True)
+                right_win = _read_bounded_window_side(first_collapsed, is_left=False)
+                if left_win is None or right_win is None:
+                    out["selection_state"] = ("unreadable", None)
+                else:
+                    moved_back, left_txt = left_win
+                    moved_fwd, right_txt = right_win
+                    if abs(moved_back) <= _UIA_CARET_LEFT and moved_fwd <= _UIA_CARET_RIGHT:
+                        pos, p_hash = _short_u16_hash(left_txt)
+                        doc_len, d_hash = _short_u16_hash(left_txt + right_txt)
+                        out["selection_state"] = ("none", f"caret:{pos}:{doc_len}:{p_hash}:{d_hash}")
+                    else:
+                        l_len, l_hash = _short_u16_hash(left_txt)
+                        r_len, r_hash = _short_u16_hash(right_txt)
+                        out["selection_state"] = (
+                            "none",
+                            f"window:{abs(moved_back)}:{moved_fwd}:{l_len}:{l_hash}:{r_len}:{r_hash}",
+                        )
+                        out["caret_window"] = (left_txt, right_txt)
             elif first_collapsed is not None and doc_rng is not None:
                 prefix_rng = doc_rng.clone()
                 if prefix_rng is None:
@@ -297,9 +346,10 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                 else:
                     try:
                         prefix_rng.move_endpoint_by_range(1, first_collapsed, 0)
-                        prefix_txt = prefix_rng.get_text(-1)
-                        doc_txt = doc_rng.get_text(-1)
-                        if prefix_txt is None or doc_txt is None:
+                        prefix_txt = prefix_rng.get_text(_UIA_MAX_RAW_CHARS + 1)
+                        doc_txt = doc_rng.get_text(_UIA_MAX_RAW_CHARS + 1)
+                        if (prefix_txt is None or doc_txt is None
+                                or len(prefix_txt) > _UIA_MAX_RAW_CHARS or len(doc_txt) > _UIA_MAX_RAW_CHARS):
                             out["selection_state"] = ("unreadable", None)
                         else:
                             pos, p_hash = _short_u16_hash(prefix_txt)
@@ -311,7 +361,7 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                         if hasattr(prefix_rng, "release"):
                             prefix_rng.release()
             else:
-                out["selection_state"] = ("none", None)
+                out["selection_state"] = ("unreadable", None)
         elif any(s is None for s in sigs) or len(ranges) > 32:
             out["selection_state"] = ("selected", None)
         else:
@@ -629,8 +679,12 @@ def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=
                     owner_pid = _clipboard_owner_pid()
                     if not target_pid or not owner_pid or owner_pid != target_pid:
                         competing = True
-                    elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    elif not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                        competing = True
+                    else:
                         first_text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
+                        if expected_probe and (not (first_text or "").strip() or selection_identity(first_text) != expected_probe):
+                            competing = True
                 finally:
                     win32clipboard.CloseClipboard()
                 if competing:
@@ -642,15 +696,20 @@ def selected_text(open_clipboard, save_clipboard, restore_clipboard, target_pid=
                     owner_pid = _clipboard_owner_pid()
                     if not target_pid or not owner_pid or owner_pid != target_pid:
                         competing = True
-                    elif win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                    elif not win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
+                        competing = True
+                    else:
                         text = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
                         if copy_seq != cur and first_text is not None and text != first_text:
                             competing = True
                 finally:
                     win32clipboard.CloseClipboard()
                 break
-        if not competing and text and expected_probe and selection_identity(text) != expected_probe:
-            competing = True
+        if not competing and copy_seq is not None:
+            if not (text or "").strip():
+                competing = True
+            elif expected_probe and selection_identity(text) != expected_probe:
+                competing = True
     finally:
         now_seq = win32clipboard.GetClipboardSequenceNumber()
         restored = True
