@@ -41,12 +41,25 @@ internal static class Instance
         return true;
     }
 
+    internal static Func<Environment.SpecialFolder, string> FolderLookup { get; set; } = Environment.GetFolderPath;
+
+    private static bool IsResolvedPath(string? path) => !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path);
+
+    internal static bool TryGetRealStateDir(out string? dir)
+    {
+        string local = FolderLookup(Environment.SpecialFolder.LocalApplicationData);
+        if (!IsResolvedPath(local)) { dir = null; return false; }
+        dir = Path.Combine(local, "Glance");
+        return true;
+    }
+
     /// <summary>The real settings folder, %LocalAppData%\Glance.</summary>
-    internal static string RealStateDir => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glance");
+    internal static string RealStateDir => TryGetRealStateDir(out string? dir) && dir != null ? dir : "";
 
     private static bool OverlapsRealFolder(string dir)
     {
-        string a = Normalize(dir), b = Normalize(RealStateDir);
+        if (!TryGetRealStateDir(out string? real) || real == null) return false;
+        string a = Normalize(dir), b = Normalize(real);
         return a == b || a.StartsWith(b + "\\", StringComparison.OrdinalIgnoreCase) || b.StartsWith(a + "\\", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -72,12 +85,41 @@ internal static class Instance
     /// <summary>Name of the Start with Windows value and of the Start menu shortcut.</summary>
     public static string EntryName => TestNs == null ? "Glance" : "Glance-test-" + TestNs;
 
-    public static string StateDir => TestNs == null
-        ? RealStateDir
-        : TestDir ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Glance-test-" + TestNs);
+    internal static bool TryGetStateDir(out string? dir) => TryGetStateDir(TestNs, TestDir, out dir);
+
+    internal static bool TryGetStateDir(string? testNs, string? testDir, out string? dir)
+    {
+        if (string.IsNullOrEmpty(testNs)) return TryGetRealStateDir(out dir);
+        if (!string.IsNullOrEmpty(testDir))
+        {
+            if (!IsResolvedPath(testDir)) { dir = null; return false; }
+            dir = testDir;
+            return true;
+        }
+        string local = FolderLookup(Environment.SpecialFolder.LocalApplicationData);
+        if (!IsResolvedPath(local)) { dir = null; return false; }
+        dir = Path.Combine(local, "Glance-test-" + testNs);
+        return true;
+    }
+
+    internal static bool TryGetShortcutDir(out string? dir) => TryGetShortcutDir(TestNs, TestDir, out dir);
+
+    internal static bool TryGetShortcutDir(string? testNs, string? testDir, out string? dir)
+    {
+        if (string.IsNullOrEmpty(testNs))
+        {
+            string programs = FolderLookup(Environment.SpecialFolder.Programs);
+            if (!IsResolvedPath(programs)) { dir = null; return false; }
+            dir = programs;
+            return true;
+        }
+        if (!TryGetStateDir(testNs, testDir, out string? stateDir) || stateDir == null) { dir = null; return false; }
+        dir = Path.Combine(stateDir, "StartMenu");
+        return true;
+    }
+
+    public static string StateDir => TryGetStateDir(out string? dir) && dir != null ? dir : "";
 
     /// <summary>The Start menu's own folder for the normal copy; a test copy keeps its shortcut inside its own test folder.</summary>
-    public static string ShortcutDir => TestNs == null
-        ? Environment.GetFolderPath(Environment.SpecialFolder.Programs)
-        : Path.Combine(StateDir, "StartMenu");
+    public static string ShortcutDir => TryGetShortcutDir(out string? dir) && dir != null ? dir : "";
 }

@@ -496,6 +496,7 @@ try
             ExePath = path,
             Pids = members.Select(m => m.pid).ToList(),
             Members = members.Select(m => new ProcessKiller.Target(m.pid, m.created)).ToList(),
+            Targets = members.Select(m => new ProcessKiller.Target(m.pid, m.created)).ToList(),
             Memory = 500_000_000,
         };
 
@@ -620,6 +621,7 @@ try
             ExePath = path,
             Pids = members.Select(m => m.pid).ToList(),
             Members = members.Select(m => new ProcessKiller.Target(m.pid, m.created)).ToList(),
+            Targets = members.Select(m => new ProcessKiller.Target(m.pid, m.created)).ToList(),
             Memory = 500_000_000,
         };
 
@@ -660,6 +662,196 @@ try
         };
         var roots = TrayApp.ConfirmedRoots(ab, procs);
         Expect(roots.SequenceEqual(new[] { 102 }), "ConfirmedRoots keeps only exact (Pid, Created) match");
+    });
+
+    Test("G1 Descendant tree confirmation: new, replaced, or reused descendants invalidate End?/As admin; unchanged tree terminates cleanly", () =>
+    {
+        var f = Fresh();
+        f.Add(100, 5000, 1, Me, "launcher");
+        f.Add(200, 5100, 1, Me, "worker");
+        f.Add(300, 5200, 1, Me, "subworker");
+
+        static ProcessGroup MakeLauncher(IReadOnlyDictionary<int, ProcInfo> table)
+        {
+            var g = new ProcessGroup
+            {
+                Key = @"c:\fake\launcher.exe",
+                Name = "Launcher",
+                ExePath = @"c:\fake\launcher.exe",
+                Pids = new List<int> { 100 },
+                Members = new List<ProcessKiller.Target> { new(100, 5000) },
+                Memory = 100_000_000,
+            };
+            ProcessScanner.PopulateTargets(g, table);
+            return g;
+        }
+
+        var procs1 = new Dictionary<int, ProcInfo>
+        {
+            [100] = new(1, 5000, 1, "launcher", Me),
+            [200] = new(100, 5100, 1, "worker", Me),
+            [300] = new(200, 5200, 1, "subworker", Me),
+        };
+
+        var stats = new SystemStats();
+        using var card = new HoverCard { Size = new Size(340, 300) };
+        int dispatches = 0;
+        var currentProcs = procs1;
+        card.KillRequested += grp =>
+        {
+            dispatches++;
+            TrayApp.DispatchEnd(card, grp, currentProcs, t => ProcessKiller.Kill(t), () => { });
+        };
+
+        // 1. Arm on procs1 -> add child 400 -> UpdateData invalidates End? and second click only re-arms
+        var g1 = MakeLauncher(procs1);
+        card.UpdateData(new List<ProcessGroup> { g1 }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        Expect(card.IsArmedForTest(g1.Key), "launcher armed with initial descendants");
+
+        var procsAdded = new Dictionary<int, ProcInfo>(procs1) { [400] = new(100, 5300, 1, "child2", Me) };
+        f.Add(400, 5300, 1, Me, "child2");
+        var gAdded = MakeLauncher(procsAdded);
+        card.UpdateData(new List<ProcessGroup> { gAdded }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(g1.Key), "added child invalidates End?");
+        card.ClickRowButtonForTest(0);
+        Expect(dispatches == 0 && f.Terminated.Count == 0 && card.IsArmedForTest(g1.Key), "click after added child only re-arms");
+
+        // 2. Replaced grandchild (300 -> 301) invalidates End?
+        var procsGrand = new Dictionary<int, ProcInfo>(procs1);
+        procsGrand.Remove(300);
+        procsGrand[301] = new(200, 5250, 1, "subworker", Me);
+        card.UpdateData(new List<ProcessGroup> { MakeLauncher(procsGrand) }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(g1.Key), "replaced grandchild invalidates End?");
+
+        // 3. Reused child PID 200 with new start time invalidates End?
+        card.UpdateData(new List<ProcessGroup> { g1 }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        var procsReused = new Dictionary<int, ProcInfo>(procs1)
+        {
+            [200] = new(100, 5150, 1, "worker", Me),
+            [300] = new(200, 5200, 1, "subworker", Me),
+        };
+        card.UpdateData(new List<ProcessGroup> { MakeLauncher(procsReused) }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(g1.Key), "reused child PID with new start time invalidates End?");
+
+        // 4. Denied attempt on child 200: DispatchEnd kills 100 & 300, marks NeedsAdmin; subset {200} keeps NeedsAdmin,
+        //    added child 400 clears NeedsAdmin, and stale PrepareAdminTargets never includes unconfirmed 400
+        f = Fresh();
+        f.Add(100, 5000, 1, Me, "launcher");
+        f.Add(200, 5100, 1, Me, "worker").OpenDenied = true;
+        f.Add(300, 5200, 1, Me, "subworker");
+        f.Add(400, 5300, 1, Me, "child2");
+        TrayApp.DispatchEnd(card, g1, procs1, t => ProcessKiller.Kill(t), () => { });
+        Expect(card.IsNeedsAdminForTest(g1.Key) && f.Terminated.SequenceEqual(new[] { 100, 300 }), "partial kill marks NeedsAdmin");
+
+        var procsSubset = new Dictionary<int, ProcInfo> { [200] = new(100, 5100, 1, "worker", Me) };
+        var gSubset = new ProcessGroup
+        {
+            Key = g1.Key, Name = "Launcher", ExePath = g1.ExePath,
+            Pids = new List<int> { 100 },
+            Members = new List<ProcessKiller.Target> { new(100, 5000) },
+            Targets = new List<ProcessKiller.Target> { new(200, 5100) },
+        };
+        card.UpdateData(new List<ProcessGroup> { gSubset }, stats, "Watching...");
+        Expect(card.IsNeedsAdminForTest(g1.Key), "NeedsAdmin survives exited descendants");
+
+        var gAfterDenyAdded = MakeLauncher(procsAdded);
+        card.UpdateData(new List<ProcessGroup> { gAfterDenyAdded }, stats, "Watching...");
+        Expect(!card.IsNeedsAdminForTest(g1.Key), "new child after denied attempt clears NeedsAdmin");
+
+        var adminTargets = TrayApp.PrepareAdminTargets(g1, procsAdded);
+        Expect(adminTargets.SequenceEqual(new[] { new ProcessKiller.Target(100, 5000), new ProcessKiller.Target(200, 5100), new ProcessKiller.Target(300, 5200) })
+            && !adminTargets.Any(t => t.Pid == 400),
+            "PrepareAdminTargets never includes unconfirmed new child 400");
+
+        // 5. Unchanged tree positive case: two clicks on unchanged g1 end all 3 processes
+        f = Fresh();
+        f.Add(100, 5000, 1, Me, "launcher");
+        f.Add(200, 5100, 1, Me, "worker");
+        f.Add(300, 5200, 1, Me, "subworker");
+        dispatches = 0;
+        card.UpdateData(new List<ProcessGroup> { g1 }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        card.ClickRowButtonForTest(0);
+        Expect(dispatches == 1 && f.Terminated.OrderBy(x => x).SequenceEqual(new[] { 100, 200, 300 }),
+            "unchanged tree ends parent, child, and grandchild on second click");
+    });
+
+    Test("G2 Unresolved Windows folders: empty LocalApplicationData/Programs never form relative paths and retry succeeds once resolved", () =>
+    {
+        var savedLookup = Instance.FolderLookup;
+        string cwd = Directory.GetCurrentDirectory();
+        string decoyRoot = Path.Combine(unitDir, "cwd-decoy");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(decoyRoot, "Glance"));
+            string decoyLnk = Path.Combine(decoyRoot, "Glance.lnk");
+            string decoySettings = Path.Combine(decoyRoot, "Glance", "settings.json");
+            File.WriteAllText(decoyLnk, "decoy-lnk");
+            File.WriteAllText(decoySettings, "decoy-settings");
+            Directory.SetCurrentDirectory(decoyRoot);
+
+            string fakeLocal = Path.Combine(unitDir, "resolved-local");
+            string fakePrograms = Path.Combine(unitDir, "resolved-programs");
+
+            // 1. Empty Programs root: ShortcutDir fails resolution; no relative Glance.lnk probed/deleted
+            Instance.FolderLookup = f => f == Environment.SpecialFolder.Programs ? "" : fakeLocal;
+            Expect(Instance.TryGetStateDir(null, null, out string? sd1) && sd1 == Path.Combine(fakeLocal, "Glance"), "LocalAppData resolved");
+            Expect(!Instance.TryGetShortcutDir(null, null, out _), "empty Programs fails resolution");
+
+            var store = new FakeRemovalStore();
+            var resEmptyProg = Settings.RemoveAll(store, isTest: false, sd1, null);
+            Expect(!resEmptyProg.Succeeded && resEmptyProg.ShortcutFailed && resEmptyProg.RemainingFiles.Count == 0,
+                "unresolved Programs reports ShortcutFailed");
+            Expect(!store.ProbedOrDeleted.Any(p => !Path.IsPathFullyQualified(p)), "zero relative probes when Programs unresolved");
+            Expect(File.Exists(decoyLnk), "CWD Glance.lnk decoy untouched");
+
+            // 2. Empty LocalApplicationData root: StateDir fails resolution; no relative Glance\\* probed/deleted
+            Instance.FolderLookup = f => f == Environment.SpecialFolder.LocalApplicationData ? "" : fakePrograms;
+            Expect(!Instance.TryGetStateDir(null, null, out _), "empty LocalApplicationData fails resolution");
+            Expect(Instance.TryGetShortcutDir(null, null, out string? shd2) && shd2 == fakePrograms, "Programs resolved");
+
+            store = new FakeRemovalStore();
+            var resEmptyLocal = Settings.RemoveAll(store, isTest: false, null, shd2);
+            Expect(!resEmptyLocal.Succeeded && !resEmptyLocal.ShortcutFailed && resEmptyLocal.RemainingFiles.SequenceEqual(Settings.OwnFiles),
+                "unresolved LocalApplicationData reports all OwnFiles remaining");
+            Expect(!store.ProbedOrDeleted.Any(p => !Path.IsPathFullyQualified(p)), "zero relative probes when LocalApplicationData unresolved");
+            Expect(File.Exists(decoySettings), "CWD Glance\\settings.json decoy untouched");
+
+            // 3. Resolved roots retry succeeds cleanly
+            Instance.FolderLookup = f => f == Environment.SpecialFolder.LocalApplicationData ? fakeLocal : fakePrograms;
+            string? shd3 = null;
+            Expect(Instance.TryGetStateDir(null, null, out string? sd3) && Instance.TryGetShortcutDir(null, null, out shd3),
+                "both roots resolve");
+            store = new FakeRemovalStore();
+            string resolvedSettings = Path.Combine(sd3!, "settings.json");
+            store.Files[resolvedSettings] = Presence.Present;
+            var resRetry = Settings.RemoveAll(store, isTest: false, sd3, shd3);
+            Expect(resRetry.Succeeded && store.Files[resolvedSettings] == Presence.Absent, "resolved retry succeeds");
+            Expect(File.Exists(decoyLnk) && File.Exists(decoySettings), "CWD decoys still untouched");
+        }
+        finally
+        {
+            Directory.SetCurrentDirectory(cwd);
+            Instance.FolderLookup = savedLookup;
+        }
+    });
+
+    Test("G2 Production OwnFiles: never probes or deletes user startup-entry.txt file", () =>
+    {
+        var store = new FakeRemovalStore();
+        string prodState = Path.Combine(unitDir, "prod-state");
+        string prodPrograms = Path.Combine(unitDir, "prod-programs");
+        string userDecoy = Path.Combine(prodState, "startup-entry.txt");
+        string ownedSettings = Path.Combine(prodState, "settings.json");
+        store.Files[userDecoy] = Presence.Present;
+        store.Files[ownedSettings] = Presence.Present;
+
+        var res = Settings.RemoveAll(store, isTest: false, prodState, prodPrograms);
+        Expect(res.Succeeded && store.Files[ownedSettings] == Presence.Absent, "production removal deletes owned settings");
+        Expect(store.Files[userDecoy] == Presence.Present && !store.ProbedOrDeleted.Contains(userDecoy),
+            "production removal never probes or deletes startup-entry.txt");
     });
 
     Test("G2 TrayApp.RemovalController: stays open on failure/Cancel, guards re-entry, aborts on exit, and quits once on Retry", () =>

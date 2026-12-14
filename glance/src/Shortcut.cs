@@ -7,16 +7,27 @@ namespace Glance;
 /// <summary>Keeps a "Glance" entry in the Start menu that opens this copy, so it's easy to start (or restart) from Start.</summary>
 internal static class Shortcut
 {
-    private static string LinkPath => Path.Combine(Instance.ShortcutDir, Instance.EntryName + ".lnk");
+    internal static bool TryGetLinkPath(string? shortcutDir, out string? linkPath)
+    {
+        if (string.IsNullOrWhiteSpace(shortcutDir) || !Path.IsPathFullyQualified(shortcutDir))
+        {
+            linkPath = null;
+            return false;
+        }
+        linkPath = Path.Combine(shortcutDir, Instance.EntryName + ".lnk");
+        return true;
+    }
 
     public static void Ensure()
     {
         try
         {
+            if (!Instance.TryGetShortcutDir(out string? dir) || !TryGetLinkPath(dir, out string? linkPath) || dir == null || linkPath == null)
+                return;
             string? exe = Environment.ProcessPath;
             if (exe == null) return;
-            Directory.CreateDirectory(Instance.ShortcutDir);
-            if (File.Exists(LinkPath) && string.Equals(Target(LinkPath), exe, StringComparison.OrdinalIgnoreCase)) return;
+            Directory.CreateDirectory(dir);
+            if (File.Exists(linkPath) && string.Equals(Target(linkPath), exe, StringComparison.OrdinalIgnoreCase)) return;
 
             var link = (IShellLinkW)new CShellLink();
             try
@@ -25,7 +36,7 @@ internal static class Shortcut
                 link.SetWorkingDirectory(Path.GetDirectoryName(exe) ?? "");
                 link.SetDescription("Memory and CPU by the clock. Open it again to restart it.");
                 link.SetIconLocation(exe, 0);
-                ((IPersistFile)link).Save(LinkPath, true);
+                ((IPersistFile)link).Save(linkPath, true);
             }
             finally { Marshal.FinalReleaseComObject(link); }
         }
@@ -34,15 +45,24 @@ internal static class Shortcut
 
     public static void Remove() => TryRemove(out _);
 
-    public static bool TryRemove(out string? error) => TryRemove(Settings.RemovalStore, out error);
-
-    internal static bool TryRemove(IRemovalStore store, out string? error)
+    public static bool TryRemove(out string? error)
     {
-        if (!Settings.TryDeletePath(store, LinkPath, out error)) return false;
+        Instance.TryGetShortcutDir(out string? dir);
+        return TryRemove(Settings.RemovalStore, dir, Instance.IsTest, out error);
+    }
+
+    internal static bool TryRemove(IRemovalStore store, string? shortcutDir, bool isTest, out string? error)
+    {
+        if (!TryGetLinkPath(shortcutDir, out string? linkPath) || shortcutDir == null || linkPath == null)
+        {
+            error = "Could not resolve Start menu folder.";
+            return false;
+        }
+        if (!Settings.TryDeletePath(store, linkPath, out error)) return false;
         try
         {
-            if (Instance.IsTest && store.IsDirectoryEmptyAndExists(Instance.ShortcutDir))
-                store.DeleteDirectory(Instance.ShortcutDir);
+            if (isTest && store.IsDirectoryEmptyAndExists(shortcutDir))
+                store.DeleteDirectory(shortcutDir);
         }
         catch { }
         return true;

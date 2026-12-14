@@ -27,6 +27,7 @@ internal sealed class HoverCard : Form
     private bool _hoverBtn, _hoverLink, _hoverGear;
     private string? _confirmKey;
     private HashSet<ProcessKiller.Target>? _confirmMembers;
+    private HashSet<ProcessKiller.Target>? _confirmTargets;
     private RowState _confirmState;
     private DateTime _confirmUntil;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
@@ -142,7 +143,11 @@ internal sealed class HoverCard : Form
             else
             {
                 if (!MatchesConfirmedSubset(match)) ClearConfirm();
-                else _confirmMembers = SnapshotMembers(match);
+                else
+                {
+                    _confirmMembers = SnapshotMembers(match);
+                    _confirmTargets = SnapshotTargets(match);
+                }
             }
         }
         if (Visible && Size != TargetSize()) ShowAt(_anchor); else Invalidate();
@@ -152,9 +157,11 @@ internal sealed class HoverCard : Form
     {
         _confirmKey = null;
         _confirmMembers = null;
+        _confirmTargets = null;
     }
 
     private static HashSet<ProcessKiller.Target> SnapshotMembers(ProcessGroup g) => new(g.Members);
+    private static HashSet<ProcessKiller.Target> SnapshotTargets(ProcessGroup g) => new(g.Targets);
 
     private bool MatchesConfirmed(ProcessGroup g) =>
         _confirmKey != null
@@ -162,7 +169,10 @@ internal sealed class HoverCard : Form
         && _confirmMembers != null
         && _confirmMembers.Count > 0
         && g.Members.Count == _confirmMembers.Count
-        && _confirmMembers.SetEquals(g.Members);
+        && _confirmMembers.SetEquals(g.Members)
+        && _confirmTargets != null
+        && g.Targets.Count == _confirmTargets.Count
+        && _confirmTargets.SetEquals(g.Targets);
 
     private bool MatchesConfirmedSubset(ProcessGroup g) =>
         _confirmKey != null
@@ -170,7 +180,11 @@ internal sealed class HoverCard : Form
         && _confirmMembers != null
         && _confirmMembers.Count > 0
         && g.Members.Count > 0
-        && g.Members.All(_confirmMembers.Contains);
+        && g.Members.All(_confirmMembers.Contains)
+        && _confirmTargets != null
+        && (_confirmTargets.Count == 0
+            ? g.Targets.Count == 0
+            : g.Targets.Count > 0 && g.Targets.All(_confirmTargets.Contains));
 
     private Size TargetSize()
     {
@@ -183,6 +197,7 @@ internal sealed class HoverCard : Form
         if (g.Members.Count == 0) { ClearConfirm(); Invalidate(); return; }
         _confirmKey = g.Key;
         _confirmMembers = SnapshotMembers(g);
+        _confirmTargets = SnapshotTargets(g);
         _confirmState = RowState.NeedsAdmin;
         _confirmUntil = DateTime.UtcNow.AddSeconds(12);
         Invalidate();
@@ -192,11 +207,15 @@ internal sealed class HoverCard : Form
     public void MarkFailed(ProcessGroup g)
     {
         var current = _rows.FirstOrDefault(r => r.Key == g.Key);
-        var confirmed = SnapshotMembers(g);
-        if (current == null || current.Protected || confirmed.Count == 0 || current.Members.Count == 0 || !current.Members.All(confirmed.Contains))
+        var confirmedMembers = SnapshotMembers(g);
+        var confirmedTargets = SnapshotTargets(g);
+        if (current == null || current.Protected || confirmedMembers.Count == 0 || current.Members.Count == 0 || !current.Members.All(confirmedMembers.Contains))
+            return;
+        if (confirmedTargets.Count == 0 ? current.Targets.Count != 0 : (current.Targets.Count == 0 || !current.Targets.All(confirmedTargets.Contains)))
             return;
         _confirmKey = g.Key;
         _confirmMembers = SnapshotMembers(current);
+        _confirmTargets = SnapshotTargets(current);
         _confirmState = RowState.Failed;
         _confirmUntil = DateTime.UtcNow.AddSeconds(8);
         Invalidate();
@@ -499,6 +518,7 @@ internal sealed class HoverCard : Form
             if (g.Members.Count == 0) { ClearConfirm(); Invalidate(); return; }
             _confirmKey = g.Key;
             _confirmMembers = SnapshotMembers(g);
+            _confirmTargets = SnapshotTargets(g);
             _confirmState = RowState.Confirm;
             _confirmUntil = DateTime.UtcNow.AddSeconds(3.5);
             Invalidate();

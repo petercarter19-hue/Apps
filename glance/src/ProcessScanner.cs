@@ -14,6 +14,7 @@ internal sealed class ProcessGroup
     public string? ExePath;
     public List<int> Pids = new();
     public List<ProcessKiller.Target> Members = new();
+    public List<ProcessKiller.Target> Targets = new();
     public long Memory;
     public double Cpu;
     public Bitmap? Icon;
@@ -148,8 +149,24 @@ internal sealed class ProcessScanner
             ? groups.Values.OrderByDescending(g => g.Cpu).ThenByDescending(g => g.Memory)
             : groups.Values.OrderByDescending(g => g.Memory).ThenByDescending(g => g.Cpu);
         var top = ordered.Take(topN).ToList();
-        foreach (var g in top) Decorate(g);
+        foreach (var g in top)
+        {
+            Decorate(g);
+            PopulateTargets(g, procs);
+        }
         return top;
+    }
+
+    internal static void PopulateTargets(ProcessGroup g, IReadOnlyDictionary<int, ProcInfo> procs)
+    {
+        if (g.Protected || g.IsSelf)
+        {
+            g.Targets = new List<ProcessKiller.Target>();
+            return;
+        }
+        g.Targets = g.IsExplorer
+            ? ProcessKiller.ExplorerTargets(g.Pids, procs)
+            : ProcessKiller.CollectTree(g.Pids, procs);
     }
 
     private static long ReadPrivateMemory(IntPtr h)

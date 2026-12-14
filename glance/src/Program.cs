@@ -55,8 +55,9 @@ internal static class Log
     {
         try
         {
-            Directory.CreateDirectory(Settings.Dir);
-            File.AppendAllText(Path.Combine(Settings.Dir, "log.txt"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {ex}{Environment.NewLine}");
+            if (!Instance.TryGetStateDir(out string? dir) || dir == null) return;
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "log.txt"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {ex}{Environment.NewLine}");
         }
         catch { }
     }

@@ -178,22 +178,23 @@ internal sealed class TrayApp : ApplicationContext
             sb.AppendLine($"ram={_ramIcon.GetRect()} cpu={_cpuIcon.GetRect()}");
             sb.AppendLine($"mem={_stats.MemPercent:0.0} cpu={_stats.CpuPercent:0.0} grower={_scanner.GrowerText()}");
             sb.Append(_card.DebugRows());
-            Directory.CreateDirectory(Settings.Dir);
-            File.WriteAllText(Path.Combine(Settings.Dir, "preview.txt"), sb.ToString());
+            if (!Instance.TryGetStateDir(out string? dir) || dir == null) return;
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "preview.txt"), sb.ToString());
 
             if (_card.Visible)
             {
                 using var bmp = new Bitmap(_card.Width, _card.Height);
                 _card.DrawToBitmap(bmp, new Rectangle(0, 0, _card.Width, _card.Height));
-                bmp.Save(Path.Combine(Settings.Dir, "card.png"));
+                bmp.Save(Path.Combine(dir, "card.png"));
             }
-            SaveTilesPreview();
+            SaveTilesPreview(dir);
         }
         catch (Exception ex) { Log.Write(ex); }
     }
 
     /// <summary>The two tiles at real tray size on the left, and the same pixels at 4x on the right.</summary>
-    private void SaveTilesPreview()
+    private void SaveTilesPreview(string dir)
     {
         int s = _renderer.Size, zoom = 4, gap = 8;
         int mem = (int)Math.Round(_stats.MemPercent), cpu = (int)Math.Round(_stats.CpuPercent);
@@ -210,7 +211,7 @@ internal sealed class TrayApp : ApplicationContext
         int x = 8 + s * 2 + gap + 24;
         g.DrawImage(ram, new Rectangle(x, 8, s * zoom, s * zoom));
         g.DrawImage(cpuTile, new Rectangle(x + s * zoom + gap * zoom, 8, s * zoom, s * zoom));
-        canvas.Save(Path.Combine(Settings.Dir, "tiles.png"));
+        canvas.Save(Path.Combine(dir, "tiles.png"));
     }
 
     private void ToggleCard(TrayIcon source)
@@ -272,6 +273,11 @@ internal sealed class TrayApp : ApplicationContext
             .Select(m => m.Pid)
             .ToList();
 
+    internal static List<ProcessKiller.Target> ConfirmedTargets(ProcessGroup g, IReadOnlyDictionary<int, ProcInfo> procs) =>
+        g.Targets
+            .Where(t => t.Created != 0 && procs.TryGetValue(t.Pid, out var info) && info.Created == t.Created)
+            .ToList();
+
     internal static void DispatchKillResult(HoverCard card, ProcessGroup g, ProcessKiller.Result r)
     {
         if (r.Denied > 0) card.MarkNeedsAdmin(g);       // Windows said no (or wouldn't say whose it is): an admin copy may be able to look
@@ -285,22 +291,30 @@ internal sealed class TrayApp : ApplicationContext
         if (refused > 0) card.MarkFailed(g); // null means the UAC prompt was cancelled: leave the row as it was
     }
 
-    private List<ProcessKiller.Target> CollectConfirmedTree(ProcessGroup g) =>
-        ProcessKiller.CollectTree(ConfirmedRoots(g, _scanner.Procs), _scanner.Procs);
-
-    private void OnKill(ProcessGroup g)
+    internal static void DispatchEnd(
+        HoverCard card,
+        ProcessGroup g,
+        IReadOnlyDictionary<int, ProcInfo> procs,
+        Func<IReadOnlyCollection<ProcessKiller.Target>, ProcessKiller.Result> kill,
+        Action startRescan)
     {
-        var tree = CollectConfirmedTree(g);
-        var r = ProcessKiller.Kill(tree);
-        DispatchKillResult(_card, g, r);
-        _rescan.Start();
+        var tree = ConfirmedTargets(g, procs);
+        var r = kill(tree);
+        DispatchKillResult(card, g, r);
+        startRescan();
     }
+
+    internal static List<ProcessKiller.Target> PrepareAdminTargets(ProcessGroup g, IReadOnlyDictionary<int, ProcInfo> procs) =>
+        ConfirmedTargets(g, procs);
+
+    private void OnKill(ProcessGroup g) =>
+        DispatchEnd(_card, g, _scanner.Procs, tree => ProcessKiller.Kill(tree), () => _rescan.Start());
 
     private async void OnKillAsAdmin(ProcessGroup g)
     {
         try
         {
-            var tree = CollectConfirmedTree(g);
+            var tree = PrepareAdminTargets(g, _scanner.Procs);
             int? refused = await Task.Run(() => ProcessKiller.KillElevated(tree));
             if (_exiting) return;
             HandleAdminKillResult(_card, _card.Visible, RefreshCard, g, refused);
@@ -350,8 +364,9 @@ internal sealed class TrayApp : ApplicationContext
     private void ShowAbout()
     {
         string version = typeof(TrayApp).Assembly.GetName().Version?.ToString(3) ?? "1.0";
+        string settingsLoc = Instance.TryGetStateDir(out string? dir) && dir != null ? dir : "(unavailable)";
         MessageBox.Show(
-            $"Glance {version}\n\nMemory and CPU in the tray. Hover a tile for the top ten apps; End is two clicks.\n\n{Environment.ProcessPath}\nSettings: {Settings.Dir}",
+            $"Glance {version}\n\nMemory and CPU in the tray. Hover a tile for the top ten apps; End is two clicks.\n\n{Environment.ProcessPath}\nSettings: {settingsLoc}",
             "About Glance", MessageBoxButtons.OK, MessageBoxIcon.None);
     }
 

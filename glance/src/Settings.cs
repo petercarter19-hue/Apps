@@ -75,7 +75,12 @@ internal sealed class Settings
     [JsonIgnore] public bool FirstRun { get; private set; }
 
     public static string Dir => Instance.StateDir;
-    private static string FilePath => Path.Combine(Dir, "settings.json");
+    private static bool TryGetFilePath(string name, out string? path)
+    {
+        if (!Instance.TryGetStateDir(out string? dir) || dir == null) { path = null; return false; }
+        path = Path.Combine(dir, name);
+        return true;
+    }
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private static string RunValue => Instance.EntryName;
 
@@ -83,8 +88,9 @@ internal sealed class Settings
     {
         try
         {
-            if (File.Exists(FilePath))
-                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(FilePath)) ?? new Settings();
+            if (!TryGetFilePath("settings.json", out string? filePath) || filePath == null) return new Settings();
+            if (File.Exists(filePath))
+                return JsonSerializer.Deserialize<Settings>(File.ReadAllText(filePath)) ?? new Settings();
             var fresh = new Settings { FirstRun = true };
             fresh.Save();
             return fresh;
@@ -97,8 +103,9 @@ internal sealed class Settings
     {
         try
         {
-            Directory.CreateDirectory(Dir);
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
+            if (!Instance.TryGetStateDir(out string? dir) || dir == null) return;
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "settings.json"), JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch (Exception ex) { Log.Write(ex); }
     }
@@ -107,13 +114,13 @@ internal sealed class Settings
     //
     // A test copy (GLANCE_TEST_NS) must never register itself at sign-in, so it keeps its "startup entry" in a file in its own
     // settings folder instead of the real Run key. If a test run is ever killed half-way, nothing is left to start at sign-in.
-    private static string StartupFile => Path.Combine(Dir, "startup-entry.txt");
+    private const string TestStartupFileName = "startup-entry.txt";
 
     public static bool StartsWithWindows()
     {
         if (Instance.IsTest)
         {
-            try { return File.Exists(StartupFile) && File.ReadAllText(StartupFile).Length > 0; }
+            try { return TryGetFilePath(TestStartupFileName, out string? startupFile) && startupFile != null && File.Exists(startupFile) && File.ReadAllText(startupFile).Length > 0; }
             catch { return false; }
         }
         try
@@ -132,7 +139,9 @@ internal sealed class Settings
     {
         if (!on)
         {
-            bool ok = TryRemoveStartup(RemovalStore, Instance.IsTest, StartupFile, RunKey, RunValue, out error);
+            string? startupFile = null;
+            if (Instance.IsTest) TryGetFilePath(TestStartupFileName, out startupFile);
+            bool ok = TryRemoveStartup(RemovalStore, Instance.IsTest, startupFile, RunKey, RunValue, out error);
             if (!ok && logErrors && error != null) Log.Write(new IOException(error));
             return ok;
         }
@@ -140,8 +149,9 @@ internal sealed class Settings
         {
             try
             {
-                Directory.CreateDirectory(Dir);
-                File.WriteAllText(StartupFile, $"\"{Environment.ProcessPath}\"");
+                if (!Instance.TryGetStateDir(out string? dir) || dir == null) { error = "Could not resolve settings folder."; return false; }
+                Directory.CreateDirectory(dir);
+                File.WriteAllText(Path.Combine(dir, TestStartupFileName), $"\"{Environment.ProcessPath}\"");
                 error = null;
                 return true;
             }
@@ -190,15 +200,21 @@ internal sealed class Settings
         }
     }
 
-    internal static bool TryRemoveStartup(IRemovalStore store, bool isTest, string startupFilePath, string runKey, string runValue, out string? error)
+    internal static bool TryRemoveStartup(IRemovalStore store, bool isTest, string? startupFilePath, string runKey, string runValue, out string? error)
     {
         try
         {
-            var before = store.ProbeStartup(isTest, startupFilePath, runKey, runValue);
+            if (isTest && (string.IsNullOrWhiteSpace(startupFilePath) || !Path.IsPathFullyQualified(startupFilePath)))
+            {
+                error = "Could not resolve startup entry folder.";
+                return false;
+            }
+            string path = startupFilePath ?? "";
+            var before = store.ProbeStartup(isTest, path, runKey, runValue);
             if (before == Presence.Absent) { error = null; return true; }
             if (before == Presence.Unknown) { error = "Could not verify Start with Windows entry."; return false; }
-            store.DeleteStartup(isTest, startupFilePath, runKey, runValue);
-            var after = store.ProbeStartup(isTest, startupFilePath, runKey, runValue);
+            store.DeleteStartup(isTest, path, runKey, runValue);
+            var after = store.ProbeStartup(isTest, path, runKey, runValue);
             if (after == Presence.Absent) { error = null; return true; }
             error = after == Presence.Unknown
                 ? "Could not verify Start with Windows removal."
@@ -222,8 +238,9 @@ internal sealed class Settings
         {
             try
             {
+                if (!TryGetFilePath(TestStartupFileName, out string? startupFile) || startupFile == null) return;
                 string want = $"\"{Environment.ProcessPath}\"";
-                if (File.Exists(StartupFile) && File.ReadAllText(StartupFile) is { Length: > 0 } s && s != want) File.WriteAllText(StartupFile, want);
+                if (File.Exists(startupFile) && File.ReadAllText(startupFile) is { Length: > 0 } s && s != want) File.WriteAllText(startupFile, want);
             }
             catch (Exception ex) { Log.Write(ex); }
             return;
@@ -238,7 +255,7 @@ internal sealed class Settings
     }
 
     /// <summary>The only files Glance ever writes in its settings folder.</summary>
-    internal static readonly string[] OwnFiles = { "settings.json", "log.txt", "preview.txt", "card.png", "tiles.png", "startup-entry.txt" };
+    internal static readonly string[] OwnFiles = { "settings.json", "log.txt", "preview.txt", "card.png", "tiles.png" };
 
     public sealed record RemoveResult(bool StartupFailed, bool ShortcutFailed, IReadOnlyList<string> RemainingFiles)
     {
@@ -254,17 +271,30 @@ internal sealed class Settings
 
     internal static RemoveResult RemoveAll(IRemovalStore store)
     {
-        bool startupOk = TryRemoveStartup(store, Instance.IsTest, StartupFile, RunKey, RunValue, out _);
-        bool shortcutOk = Shortcut.TryRemove(store, out _);
+        Instance.TryGetStateDir(out string? stateDir);
+        Instance.TryGetShortcutDir(out string? shortcutDir);
+        return RemoveAll(store, Instance.IsTest, stateDir, shortcutDir);
+    }
+
+    internal static RemoveResult RemoveAll(IRemovalStore store, bool isTest, string? stateDir, string? shortcutDir)
+    {
+        bool resolvedStateDir = !string.IsNullOrWhiteSpace(stateDir) && Path.IsPathFullyQualified(stateDir);
+        string? startupFile = isTest && resolvedStateDir ? Path.Combine(stateDir!, TestStartupFileName) : null;
+        bool startupOk = TryRemoveStartup(store, isTest, startupFile, RunKey, RunValue, out _);
+        bool shortcutOk = Shortcut.TryRemove(store, shortcutDir, isTest, out _);
         var remainingFiles = new List<string>();
+        if (!resolvedStateDir)
+        {
+            remainingFiles.AddRange(OwnFiles);
+            return new RemoveResult(!startupOk, !shortcutOk, remainingFiles);
+        }
         foreach (var name in OwnFiles)
         {
-            if (Instance.IsTest && name == "startup-entry.txt") continue;
-            string path = Path.Combine(Dir, name);
+            string path = Path.Combine(stateDir!, name);
             if (!TryDeletePath(store, path, out _))
                 remainingFiles.Add(name);
         }
-        try { if (store.IsDirectoryEmptyAndExists(Dir)) store.DeleteDirectory(Dir); }
+        try { if (store.IsDirectoryEmptyAndExists(stateDir!)) store.DeleteDirectory(stateDir!); }
         catch { }
         return new RemoveResult(!startupOk, !shortcutOk, remainingFiles);
     }
@@ -275,7 +305,10 @@ internal sealed class Settings
         if (result.StartupFailed) items.Add("• Start with Windows entry");
         if (result.ShortcutFailed) items.Add("• Start menu shortcut");
         if (result.RemainingFiles.Count > 0)
-            items.Add($"• Glance's own files in {Dir}: {string.Join(", ", result.RemainingFiles)}");
+        {
+            string location = Instance.TryGetStateDir(out string? dir) && dir != null ? $" in {dir}" : "";
+            items.Add($"• Glance's own files{location}: {string.Join(", ", result.RemainingFiles)}");
+        }
         return "Glance couldn't remove everything:\n\n"
             + string.Join("\n", items)
             + "\n\nClose anything using those items and choose Retry, or Cancel to keep Glance running.";
