@@ -9,8 +9,13 @@
 //
 // Exit code = number of failed checks.
 using System.Diagnostics;
+using System.Drawing;
+using System.Reflection;
 using System.Security.Principal;
+using System.Windows.Forms;
 using Glance;
+
+bool runLive = !args.Contains("--no-live", StringComparer.OrdinalIgnoreCase);
 
 // A test copy gets its own names for everything, so nothing here can touch the real Glance, its settings, startup entry or shortcut.
 string unitNs = "unit" + Guid.NewGuid().ToString("N")[..8];
@@ -417,10 +422,299 @@ try
         Expect(File.Exists(decoy) && File.Exists(Path.Combine(sub, "taxes.docx")), "other files untouched");
         Expect(Directory.Exists(unitDir), "folder stays while it still holds other things");
         File.Delete(decoy); Directory.Delete(sub, true);
-        Settings.RemoveAll();
+        var cleanResult = Settings.RemoveAll();
+        Expect(cleanResult.Succeeded, "clean removal reports success");
         Expect(!Directory.Exists(unitDir), "folder removed once nothing else is in it");
     });
 
+    Test("G2 Settings.RemoveAll: locked Glance file is reported, non-Glance file preserved, retry succeeds", () =>
+    {
+        Directory.CreateDirectory(unitDir);
+        foreach (var n in Settings.OwnFiles) File.WriteAllText(Path.Combine(unitDir, n), "x");
+        string decoy = Path.Combine(unitDir, "keep-me.txt");
+        File.WriteAllText(decoy, "keep");
+        string lockedFile = Path.Combine(unitDir, "settings.json");
+        Settings.RemoveResult r1;
+        using (var fs = new FileStream(lockedFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            r1 = Settings.RemoveAll();
+        }
+        Expect(!r1.Succeeded && !r1.StartupFailed && !r1.ShortcutFailed, "only file removal failed");
+        Expect(r1.RemainingFiles.SequenceEqual(new[] { "settings.json" }), "remaining file listed");
+        Expect(File.Exists(decoy), "arbitrary file untouched");
+        Expect(!File.Exists(Path.Combine(unitDir, "log.txt")), "log.txt not recreated during removal");
+        Expect(Settings.FormatRemoveFailure(r1).Contains("settings.json"), "failure text names locked file");
+
+        var r2 = Settings.RemoveAll();
+        Expect(r2.Succeeded && !File.Exists(lockedFile) && File.Exists(decoy), "retry removes settings.json and keeps decoy");
+        File.Delete(decoy);
+        Expect(Settings.RemoveAll().Succeeded && !Directory.Exists(unitDir), "cleanup succeeds");
+    });
+
+    Test("G2 Settings.RemoveAll: refused startup removal is reported independently and retry succeeds", () =>
+    {
+        Directory.CreateDirectory(unitDir);
+        Settings.SetStartWithWindows(true);
+        string startupFile = Path.Combine(unitDir, "startup-entry.txt");
+        Settings.RemoveResult r1;
+        using (var fs = new FileStream(startupFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            r1 = Settings.RemoveAll();
+        }
+        Expect(!r1.Succeeded && r1.StartupFailed && !r1.ShortcutFailed && r1.RemainingFiles.Count == 0, "startup-only failure flagged without duplicating into RemainingFiles");
+        Expect(!File.Exists(Path.Combine(unitDir, "log.txt")), "log.txt not recreated");
+        Expect(Settings.FormatRemoveFailure(r1).Contains("Start with Windows"), "failure text names startup entry");
+
+        var r2 = Settings.RemoveAll();
+        Expect(r2.Succeeded && !Settings.StartsWithWindows() && !Directory.Exists(unitDir), "retry removes startup entry");
+    });
+
+    Test("G2 Settings.RemoveAll: locked shortcut is reported independently and retry succeeds", () =>
+    {
+        Directory.CreateDirectory(unitDir);
+        Directory.CreateDirectory(Instance.ShortcutDir);
+        string lnk = Path.Combine(Instance.ShortcutDir, Instance.EntryName + ".lnk");
+        File.WriteAllText(lnk, "fake-lnk");
+        Settings.RemoveResult r1;
+        using (var fs = new FileStream(lnk, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            r1 = Settings.RemoveAll();
+        }
+        Expect(!r1.Succeeded && !r1.StartupFailed && r1.ShortcutFailed && r1.RemainingFiles.Count == 0, "shortcut failure flagged");
+        Expect(Settings.FormatRemoveFailure(r1).Contains("Start menu shortcut"), "failure text names shortcut");
+
+        var r2 = Settings.RemoveAll();
+        Expect(r2.Succeeded && !File.Exists(lnk) && !Directory.Exists(unitDir), "retry removes shortcut");
+    });
+
+    Test("G1 HoverCard: End? invalidates on replacement PID, reused PID with new start time, or group member change", () =>
+    {
+        static ProcessGroup MakeGroup(string path, params (int pid, long created)[] members) => new()
+        {
+            Key = path.ToLowerInvariant(),
+            Name = Path.GetFileNameWithoutExtension(path),
+            ExePath = path,
+            Pids = members.Select(m => m.pid).ToList(),
+            Members = members.Select(m => new ProcessKiller.Target(m.pid, m.created)).ToList(),
+            Memory = 500_000_000,
+        };
+
+        var stats = new SystemStats();
+        using var card = new HoverCard { Size = new Size(340, 300) };
+        int kills = 0, adminKills = 0, explorerRestarts = 0;
+        card.KillRequested += _ => kills++;
+        card.KillAsAdminRequested += _ => adminKills++;
+        card.RestartExplorerRequested += _ => explorerRestarts++;
+
+        // 1. Replacement PID with identical path resets End?
+        string exe = @"c:\fake\hog.exe";
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (1001, 5000)) }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        Expect(card.IsArmedForTest(exe), "first click arms End?");
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (2002, 6000)) }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(exe), "replacement PID invalidates End?");
+        card.ClickRowButtonForTest(0);
+        Expect(kills == 0 && card.IsArmedForTest(exe), "click after replacement only re-arms");
+
+        // 2. Same PID reused with different start identity resets End?
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (2002, 6001)) }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(exe), "reused PID with new start time invalidates End?");
+
+        // 3. Multi-process group: same members in different order stay armed; adding or removing a member invalidates
+        string multi = @"c:\fake\browser.exe";
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(multi, (100, 10), (101, 11)) }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(multi, (101, 11), (100, 10)) }, stats, "Watching...");
+        Expect(card.IsArmedForTest(multi), "same member identities stay armed");
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(multi, (100, 10), (101, 11), (102, 12)) }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(multi), "added member invalidates End?");
+        card.ClickRowButtonForTest(0);
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(multi, (100, 10)) }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(multi), "removed member invalidates End?");
+
+        // 4. Direct second click before UpdateData with changed members re-arms instead of killing
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (3001, 7000)) }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        var rowsField = typeof(HoverCard).GetField("_rows", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        rowsField.SetValue(card, new List<ProcessGroup> { MakeGroup(exe, (3001, 7000), (3002, 7001)) });
+        card.ClickRowButtonForTest(0);
+        Expect(kills == 0 && card.IsArmedForTest(exe), "changed members on second click re-arm without killing");
+
+        // 5. NeedsAdmin and Explorer Restart? also invalidate when members change; unchanged second click still confirms
+        var gAdmin = MakeGroup(exe, (4001, 8000));
+        card.UpdateData(new List<ProcessGroup> { gAdmin }, stats, "Watching...");
+        card.MarkNeedsAdmin(gAdmin);
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (4002, 8001)) }, stats, "Watching...");
+        Expect(!card.IsNeedsAdminForTest(exe) && !card.IsArmedForTest(exe) && adminKills == 0, "NeedsAdmin invalidated on replacement");
+        card.ClickRowButtonForTest(0);
+        card.ClickRowButtonForTest(0);
+        Expect(kills == 1, "unchanged group still confirms on second click");
+
+        var exp1 = MakeGroup(@"c:\windows\explorer.exe", (5001, 9000));
+        exp1.IsExplorer = true;
+        card.UpdateData(new List<ProcessGroup> { exp1 }, stats, "Watching...");
+        card.ClickRowButtonForTest(0);
+        var exp2 = MakeGroup(@"c:\windows\explorer.exe", (5002, 9001));
+        exp2.IsExplorer = true;
+        card.UpdateData(new List<ProcessGroup> { exp2 }, stats, "Watching...");
+        Expect(!card.IsArmedForTest(@"c:\windows\explorer.exe") && explorerRestarts == 0, "Explorer Restart? invalidated on replacement");
+    });
+
+    Test("G2 FakeRemovalStore: inaccessible, unverifiable, genuine-absent, and retry paths keep unknown distinct from absent", () =>
+    {
+        var store = new FakeRemovalStore();
+        // Genuine absence across all items succeeds without touching anything
+        var absent = Settings.RemoveAll(store);
+        Expect(absent.Succeeded && !absent.StartupFailed && !absent.ShortcutFailed && absent.RemainingFiles.Count == 0, "genuine absence succeeds");
+
+        // Access denied on ProbeFile (Unknown) for settings.json + shortcut + ProbeStartup Unknown -> all reported failed
+        string settingsPath = Path.Combine(Settings.Dir, "settings.json");
+        string shortcutPath = Path.Combine(Instance.ShortcutDir, Instance.EntryName + ".lnk");
+        store.Files[settingsPath] = Presence.Unknown;
+        store.Files[shortcutPath] = Presence.Unknown;
+        store.Startup = Presence.Unknown;
+        var unknownRes = Settings.RemoveAll(store);
+        Expect(!unknownRes.Succeeded && unknownRes.StartupFailed && unknownRes.ShortcutFailed && unknownRes.RemainingFiles.SequenceEqual(new[] { "settings.json" }),
+            "unknown presence never treated as absent");
+
+        // Post-delete verification failure (DeleteFile doesn't throw, but ProbeFile still reports Unknown/Present)
+        store.Files[settingsPath] = Presence.Present;
+        store.Files[shortcutPath] = Presence.Present;
+        store.Startup = Presence.Present;
+        store.LeaveAfterDelete.Add(settingsPath);
+        store.LeaveStartupAfterDelete = true;
+        store.StartupAfterDelete = Presence.Unknown;
+        store.DenyDelete.Add(shortcutPath);
+        var verifyFail = Settings.RemoveAll(store);
+        Expect(!verifyFail.Succeeded && verifyFail.StartupFailed && verifyFail.ShortcutFailed && verifyFail.RemainingFiles.SequenceEqual(new[] { "settings.json" }),
+            "verification failure and denied delete reported");
+
+        // Unrelated file in fake store is never probed or deleted, and retry succeeds once access/verification recovers
+        string unrelated = Path.Combine(Settings.Dir, "photos.jpg");
+        store.Files[unrelated] = Presence.Present;
+        store.LeaveAfterDelete.Clear();
+        store.LeaveStartupAfterDelete = false;
+        store.Startup = Presence.Present;
+        store.DenyDelete.Clear();
+        var retryOk = Settings.RemoveAll(store);
+        Expect(retryOk.Succeeded && store.Files[unrelated] == Presence.Present && !store.ProbedOrDeleted.Contains(unrelated),
+            "retry succeeds and unrelated file untouched");
+
+        // Non-test (Registry) startup path via TryRemoveStartup also distinguishes Unknown, refused, and Absent->Success
+        store.Startup = Presence.Unknown;
+        Expect(!Settings.TryRemoveStartup(store, isTest: false, "", @"Software\Fake", "Glance", out _), "non-test Unknown startup fails");
+        store.Startup = Presence.Present;
+        store.DenyStartupDelete = true;
+        Expect(!Settings.TryRemoveStartup(store, isTest: false, "", @"Software\Fake", "Glance", out _), "non-test denied startup fails");
+        store.DenyStartupDelete = false;
+        Expect(Settings.TryRemoveStartup(store, isTest: false, "", @"Software\Fake", "Glance", out _) && store.Startup == Presence.Absent,
+            "non-test retry removes startup");
+    });
+
+    Test("G1 Multi-process partial kill & TrayApp wiring: NeedsAdmin/MarkFailed survive subset exit, clear on new member, and ConfirmedRoots guards stale PIDs", () =>
+    {
+        static ProcessGroup MakeGroup(string path, params (int pid, long created)[] members) => new()
+        {
+            Key = path.ToLowerInvariant(),
+            Name = Path.GetFileNameWithoutExtension(path),
+            ExePath = path,
+            Pids = members.Select(m => m.pid).ToList(),
+            Members = members.Select(m => new ProcessKiller.Target(m.pid, m.created)).ToList(),
+            Memory = 500_000_000,
+        };
+
+        var stats = new SystemStats();
+        using var card = new HoverCard { Size = new Size(340, 300) };
+        string exe = @"c:\fake\multi.exe";
+        var ab = MakeGroup(exe, (101, 1000), (102, 2000));
+        card.UpdateData(new List<ProcessGroup> { ab }, stats, "Watching...");
+
+        // Partial kill leaves B denied -> NeedsAdmin survives UpdateData({B}), clears on UpdateData({B,C}) or {C}
+        TrayApp.DispatchKillResult(card, ab, new ProcessKiller.Result(Killed: 1, Denied: 1, Gone: 0));
+        Expect(card.IsNeedsAdminForTest(exe), "NeedsAdmin set on Denied > 0");
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (102, 2000)) }, stats, "Watching...");
+        Expect(card.IsNeedsAdminForTest(exe), "NeedsAdmin survives subset {B}");
+        card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (102, 2000), (103, 3000)) }, stats, "Watching...");
+        Expect(!card.IsNeedsAdminForTest(exe), "NeedsAdmin clears when new member C joins");
+
+        // Admin kill partial exit: {A,B} -> RefreshCard leaves {B} -> HandleAdminKillResult still marks {B} Failed
+        card.UpdateData(new List<ProcessGroup> { ab }, stats, "Watching...");
+        TrayApp.HandleAdminKillResult(card, cardVisible: true, () =>
+            card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (102, 2000)) }, stats, "Watching..."), ab, refused: 1);
+        Expect(card.IsFailedForTest(exe), "MarkFailed survives subset {B}");
+
+        // Replacement {C} must not inherit MarkFailed, and hidden card must stay un-armed
+        TrayApp.HandleAdminKillResult(card, cardVisible: true, () =>
+            card.UpdateData(new List<ProcessGroup> { MakeGroup(exe, (103, 3000)) }, stats, "Watching..."), ab, refused: 1);
+        Expect(!card.IsFailedForTest(exe), "MarkFailed rejects replacement {C}");
+
+        card.UpdateData(new List<ProcessGroup> { ab }, stats, "Watching...");
+        TrayApp.HandleAdminKillResult(card, cardVisible: false, () => { }, ab, refused: 1);
+        Expect(!card.IsFailedForTest(exe), "hidden card does not arm Failed");
+
+        // ConfirmedRoots rejects PID 101 whose start time changed in _scanner.Procs
+        var procs = new Dictionary<int, ProcInfo>
+        {
+            [101] = new(1, 1999, 1, "multi", Me),
+            [102] = new(1, 2000, 1, "multi", Me),
+        };
+        var roots = TrayApp.ConfirmedRoots(ab, procs);
+        Expect(roots.SequenceEqual(new[] { 102 }), "ConfirmedRoots keeps only exact (Pid, Created) match");
+    });
+
+    Test("G2 TrayApp.RemovalController: stays open on failure/Cancel, guards re-entry, aborts on exit, and quits once on Retry", () =>
+    {
+        var ctrl = new TrayApp.RemovalController();
+        int closeCalls = 0, removeCalls = 0, quitCalls = 0, focusCalls = 0;
+        bool exiting = false;
+
+        // 1. Failure -> Cancel: does not quit, leaves Removing=false so later run works
+        bool reentrantInsidePrompt = false;
+        bool ok1 = ctrl.Run(
+            isExiting: () => exiting,
+            closeCard: () => closeCalls++,
+            confirm: () => DialogResult.OK,
+            removeAll: () => { removeCalls++; return new Settings.RemoveResult(false, false, new[] { "settings.json" }); },
+            promptRetry: _ =>
+            {
+                // Simulate re-entrant click while dialog is open
+                reentrantInsidePrompt = ctrl.Run(() => false, () => { }, () => DialogResult.OK,
+                    () => { removeCalls++; return new Settings.RemoveResult(false, false, Array.Empty<string>()); },
+                    _ => DialogResult.Cancel, () => quitCalls++, () => focusCalls++);
+                return DialogResult.Cancel;
+            },
+            quit: () => quitCalls++,
+            focusActive: () => focusCalls++);
+        Expect(!ok1 && !ctrl.Removing && !reentrantInsidePrompt && closeCalls == 1 && removeCalls == 1 && quitCalls == 0 && focusCalls == 1,
+            "failure + Cancel keeps app alive and blocks re-entry");
+
+        // 2. Failure -> Retry -> Succeeds on 2nd attempt and calls quit once
+        int attempt = 0;
+        bool ok2 = ctrl.Run(
+            isExiting: () => exiting,
+            closeCard: () => closeCalls++,
+            confirm: () => DialogResult.OK,
+            removeAll: () => (++attempt == 1)
+                ? new Settings.RemoveResult(true, false, Array.Empty<string>())
+                : new Settings.RemoveResult(false, false, Array.Empty<string>()),
+            promptRetry: _ => DialogResult.Retry,
+            quit: () => quitCalls++);
+        Expect(ok2 && attempt == 2 && quitCalls == 1 && !ctrl.Removing, "Retry after unlock succeeds and quits once");
+
+        // 3. External quit during retry prompt aborts without re-running removal or calling quit again
+        int extraRemoves = 0;
+        bool ok3 = ctrl.Run(
+            isExiting: () => exiting,
+            closeCard: () => { },
+            confirm: () => DialogResult.OK,
+            removeAll: () => { extraRemoves++; return new Settings.RemoveResult(false, true, Array.Empty<string>()); },
+            promptRetry: _ => { exiting = true; return DialogResult.Retry; },
+            quit: () => quitCalls++);
+        Expect(!ok3 && extraRemoves == 1 && quitCalls == 1 && !ctrl.Removing, "external exit aborts retry loop cleanly");
+    });
+
+    if (runLive)
+    {
     // ---------------------------------------------------------------- live, read-only plus one harmless process we start ourselves
     Test("Live: the real Windows calls read this account's id and it matches Windows' own answer", () =>
     {
@@ -450,6 +744,7 @@ try
             try { if (!child.HasExited && child.StartTime == started) child.Kill(); } catch { }
         }
     });
+    }
 }
 finally
 {
@@ -515,5 +810,42 @@ namespace Glance
         public bool ExplorerRunningFor(string? sid) => ExplorerRunning;
         public void StartExplorer() => ExplorerStarts++;
         public void Sleep(int milliseconds) { }
+    }
+
+    internal sealed class FakeRemovalStore : IRemovalStore
+    {
+        public readonly Dictionary<string, Presence> Files = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<string> DenyDelete = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<string> LeaveAfterDelete = new(StringComparer.OrdinalIgnoreCase);
+        public readonly HashSet<string> ProbedOrDeleted = new(StringComparer.OrdinalIgnoreCase);
+        public Presence Startup = Presence.Absent;
+        public bool LeaveStartupAfterDelete;
+        public bool DenyStartupDelete;
+        public Presence StartupAfterDelete = Presence.Present;
+
+        public Presence ProbeFile(string path)
+        {
+            ProbedOrDeleted.Add(path);
+            return Files.TryGetValue(path, out var p) ? p : Presence.Absent;
+        }
+
+        public void DeleteFile(string path)
+        {
+            ProbedOrDeleted.Add(path);
+            if (DenyDelete.Contains(path)) throw new UnauthorizedAccessException("access denied");
+            if (!LeaveAfterDelete.Contains(path)) Files[path] = Presence.Absent;
+        }
+
+        public bool IsDirectoryEmptyAndExists(string path) => false;
+        public void DeleteDirectory(string path) { }
+
+        public Presence ProbeStartup(bool isTest, string startupFilePath, string runKey, string runValue) => Startup;
+
+        public void DeleteStartup(bool isTest, string startupFilePath, string runKey, string runValue)
+        {
+            if (DenyStartupDelete) throw new UnauthorizedAccessException("registry access denied");
+            if (LeaveStartupAfterDelete) { Startup = StartupAfterDelete; return; }
+            Startup = Presence.Absent;
+        }
     }
 }

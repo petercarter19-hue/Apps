@@ -13,6 +13,7 @@ internal sealed class ProcessGroup
     public string Name = "";
     public string? ExePath;
     public List<int> Pids = new();
+    public List<ProcessKiller.Target> Members = new();
     public long Memory;
     public double Cpu;
     public Bitmap? Icon;
@@ -129,6 +130,7 @@ internal sealed class ProcessScanner
                         groups[gkey] = g;
                     }
                     g.Pids.Add(pid);
+                    g.Members.Add(new ProcessKiller.Target(pid, created));
                     g.Memory += mem;
                     g.Cpu += cpu;
                 }

@@ -26,6 +26,7 @@ internal sealed class HoverCard : Form
     private int _hoverRow = -1, _hoverTab = -1;
     private bool _hoverBtn, _hoverLink, _hoverGear;
     private string? _confirmKey;
+    private HashSet<ProcessKiller.Target>? _confirmMembers;
     private RowState _confirmState;
     private DateTime _confirmUntil;
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 250 };
@@ -60,7 +61,7 @@ internal sealed class HoverCard : Form
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
         _timer.Tick += (_, _) =>
         {
-            if (_confirmKey != null && DateTime.UtcNow > _confirmUntil) { _confirmKey = null; Invalidate(); }
+            if (_confirmKey != null && DateTime.UtcNow > _confirmUntil) { ClearConfirm(); Invalidate(); }
         };
         _timer.Start();
     }
@@ -100,7 +101,7 @@ internal sealed class HoverCard : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible) { _confirmKey = null; Invalidate(); }
+        if (!Visible) { ClearConfirm(); Invalidate(); }
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
@@ -129,9 +130,47 @@ internal sealed class HoverCard : Form
         _memPct = stats.MemPercent; _cpuPct = stats.CpuPercent;
         _memUsed = stats.MemUsed; _memTotal = stats.MemTotal; _cores = stats.Cores;
         _grower = grower;
-        if (_confirmKey != null && !rows.Any(r => r.Key == _confirmKey)) _confirmKey = null;
+        if (_confirmKey != null)
+        {
+            var match = rows.FirstOrDefault(r => r.Key == _confirmKey);
+            if (match == null || match.Protected)
+                ClearConfirm();
+            else if (_confirmState == RowState.Confirm)
+            {
+                if (!MatchesConfirmed(match)) ClearConfirm();
+            }
+            else
+            {
+                if (!MatchesConfirmedSubset(match)) ClearConfirm();
+                else _confirmMembers = SnapshotMembers(match);
+            }
+        }
         if (Visible && Size != TargetSize()) ShowAt(_anchor); else Invalidate();
     }
+
+    private void ClearConfirm()
+    {
+        _confirmKey = null;
+        _confirmMembers = null;
+    }
+
+    private static HashSet<ProcessKiller.Target> SnapshotMembers(ProcessGroup g) => new(g.Members);
+
+    private bool MatchesConfirmed(ProcessGroup g) =>
+        _confirmKey != null
+        && _confirmKey == g.Key
+        && _confirmMembers != null
+        && _confirmMembers.Count > 0
+        && g.Members.Count == _confirmMembers.Count
+        && _confirmMembers.SetEquals(g.Members);
+
+    private bool MatchesConfirmedSubset(ProcessGroup g) =>
+        _confirmKey != null
+        && _confirmKey == g.Key
+        && _confirmMembers != null
+        && _confirmMembers.Count > 0
+        && g.Members.Count > 0
+        && g.Members.All(_confirmMembers.Contains);
 
     private Size TargetSize()
     {
@@ -139,18 +178,25 @@ internal sealed class HoverCard : Form
         return new Size((int)(LogicalWidth * s), (int)(LogicalHeight * s));
     }
 
-    public void MarkNeedsAdmin(string key)
+    public void MarkNeedsAdmin(ProcessGroup g)
     {
-        _confirmKey = key;
+        if (g.Members.Count == 0) { ClearConfirm(); Invalidate(); return; }
+        _confirmKey = g.Key;
+        _confirmMembers = SnapshotMembers(g);
         _confirmState = RowState.NeedsAdmin;
         _confirmUntil = DateTime.UtcNow.AddSeconds(12);
         Invalidate();
     }
 
     /// <summary>Windows refused even as administrator: say so on the row instead of failing silently.</summary>
-    public void MarkFailed(string key)
+    public void MarkFailed(ProcessGroup g)
     {
-        _confirmKey = key;
+        var current = _rows.FirstOrDefault(r => r.Key == g.Key);
+        var confirmed = SnapshotMembers(g);
+        if (current == null || current.Protected || confirmed.Count == 0 || current.Members.Count == 0 || !current.Members.All(confirmed.Contains))
+            return;
+        _confirmKey = g.Key;
+        _confirmMembers = SnapshotMembers(current);
         _confirmState = RowState.Failed;
         _confirmUntil = DateTime.UtcNow.AddSeconds(8);
         Invalidate();
@@ -292,8 +338,9 @@ internal sealed class HoverCard : Form
         if (i >= _rows.Count) return;
 
         var p = _rows[i];
-        bool failed = _confirmKey == p.Key && _confirmState == RowState.Failed;
-        bool confirm = _confirmKey == p.Key && !failed;
+        bool sameConfirmed = MatchesConfirmed(p);
+        bool failed = sameConfirmed && _confirmState == RowState.Failed;
+        bool confirm = sameConfirmed && !failed;
         if (confirm) { using var b = new SolidBrush(_t.DangerBg); g.FillRectangle(b, r.X, r.Y + 1, r.Width, r.Height - 1); }
         else if (_hoverRow == i) { using var b = new SolidBrush(_t.HoverBg); g.FillRectangle(b, r.X, r.Y + 1, r.Width, r.Height - 1); }
 
@@ -424,10 +471,21 @@ internal sealed class HoverCard : Form
         {
             var p = _rows[i];
             string flags = (p.Protected ? "protected " : "") + (p.IsExplorer ? "explorer " : "") + (p.IsSelf ? "self " : "")
-                + (_confirmKey == p.Key && _confirmState != RowState.Failed ? "armed " : "");
+                + (MatchesConfirmed(p) && _confirmState != RowState.Failed ? "armed " : "");
             sb.AppendLine($"{i}|{p.Name}|{p.Key}|{string.Join(',', p.Pids)}|{p.Memory}|{flags.Trim()}|btn={RectangleToScreen(R(_btns[i]))}");
         }
         return sb.ToString();
+    }
+
+    internal bool IsArmedForTest(string key) => _confirmKey == key && _confirmState != RowState.Failed;
+
+    internal bool IsNeedsAdminForTest(string key) => _confirmKey == key && _confirmState == RowState.NeedsAdmin;
+
+    internal bool IsFailedForTest(string key) => _confirmKey == key && _confirmState == RowState.Failed;
+
+    internal void ClickRowButtonForTest(int index)
+    {
+        if (index >= 0 && index < _rows.Count) HandleButton(_rows[index]);
     }
 
     private void HandleButton(ProcessGroup g)
@@ -435,10 +493,12 @@ internal sealed class HoverCard : Form
         if (g.Protected) return;
         if (g.IsSelf) { QuitRequested?.Invoke(); return; }
 
-        if (_confirmKey != g.Key || _confirmState == RowState.Failed)
+        if (!MatchesConfirmed(g) || _confirmState == RowState.Failed)
         {
-            // First click only arms the button. Nothing happens on a stray click.
+            // First click (or any change in group membership since first click) only arms the button. Nothing happens on a stray click.
+            if (g.Members.Count == 0) { ClearConfirm(); Invalidate(); return; }
             _confirmKey = g.Key;
+            _confirmMembers = SnapshotMembers(g);
             _confirmState = RowState.Confirm;
             _confirmUntil = DateTime.UtcNow.AddSeconds(3.5);
             Invalidate();
@@ -446,7 +506,7 @@ internal sealed class HoverCard : Form
         }
 
         var state = _confirmState;
-        _confirmKey = null;
+        ClearConfirm();
         Invalidate();
         if (state == RowState.NeedsAdmin) { KillAsAdminRequested?.Invoke(g); return; }
         if (g.IsExplorer) RestartExplorerRequested?.Invoke(g);

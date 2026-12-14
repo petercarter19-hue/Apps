@@ -14,7 +14,9 @@ internal sealed class TrayApp : ApplicationContext
     private readonly TrayIcon _ramIcon, _cpuIcon;
     private readonly HoverCard _card = new();
     private readonly ContextMenuStrip _menu = new();
-    private readonly ToolStripMenuItem _miCpuTile, _miStartup;
+    private readonly ToolStripMenuItem _miCpuTile, _miStartup, _miRemove;
+    private readonly RemovalController _removal = new();
+    private Form? _removalOwner;
 
     private readonly WinTimer _tick = new() { Interval = 1000 };     // tiles
     private readonly WinTimer _bgScan = new() { Interval = 30000 };  // keeps the "biggest grower" history while the card is closed
@@ -60,7 +62,8 @@ internal sealed class TrayApp : ApplicationContext
         _menu.Items.Add("Open Task Manager", null, (_, _) => OpenTaskManager());
         _menu.Items.Add("About Glance", null, (_, _) => ShowAbout());
         _menu.Items.Add(new ToolStripSeparator());
-        _menu.Items.Add("Remove Glance from this PC...", null, (_, _) => RemoveFromPc());
+        _miRemove = new ToolStripMenuItem("Remove Glance from this PC...", null, (_, _) => RemoveFromPc());
+        _menu.Items.Add(_miRemove);
         _menu.Items.Add("Quit Glance", null, (_, _) => Quit());
 
         _card.KillRequested += OnKill;
@@ -166,7 +169,7 @@ internal sealed class TrayApp : ApplicationContext
     /// <summary>With --preview, drop the card state into %LocalAppData%\Glance\preview.txt so a script can drive and check it.</summary>
     private void WritePreview()
     {
-        if (!_preview) return;
+        if (!_preview || _removal.Removing || _exiting) return;
         try
         {
             var sb = new System.Text.StringBuilder();
@@ -263,12 +266,33 @@ internal sealed class TrayApp : ApplicationContext
 
     // ---- actions ---------------------------------------------------------------------------
 
+    internal static List<int> ConfirmedRoots(ProcessGroup g, IReadOnlyDictionary<int, ProcInfo> procs) =>
+        g.Members
+            .Where(m => m.Created != 0 && procs.TryGetValue(m.Pid, out var info) && info.Created == m.Created)
+            .Select(m => m.Pid)
+            .ToList();
+
+    internal static void DispatchKillResult(HoverCard card, ProcessGroup g, ProcessKiller.Result r)
+    {
+        if (r.Denied > 0) card.MarkNeedsAdmin(g);       // Windows said no (or wouldn't say whose it is): an admin copy may be able to look
+        else if (r.Refused > 0) card.MarkFailed(g);     // it belongs to someone else: no copy of Glance may end it
+    }
+
+    internal static void HandleAdminKillResult(HoverCard card, bool cardVisible, Action refreshCard, ProcessGroup g, int? refused)
+    {
+        if (!cardVisible) return;
+        refreshCard();
+        if (refused > 0) card.MarkFailed(g); // null means the UAC prompt was cancelled: leave the row as it was
+    }
+
+    private List<ProcessKiller.Target> CollectConfirmedTree(ProcessGroup g) =>
+        ProcessKiller.CollectTree(ConfirmedRoots(g, _scanner.Procs), _scanner.Procs);
+
     private void OnKill(ProcessGroup g)
     {
-        var tree = ProcessKiller.CollectTree(g.Pids, _scanner.Procs);
+        var tree = CollectConfirmedTree(g);
         var r = ProcessKiller.Kill(tree);
-        if (r.Denied > 0) _card.MarkNeedsAdmin(g.Key);       // Windows said no (or wouldn't say whose it is): an admin copy may be able to look
-        else if (r.Refused > 0) _card.MarkFailed(g.Key);     // it belongs to someone else: no copy of Glance may end it
+        DispatchKillResult(_card, g, r);
         _rescan.Start();
     }
 
@@ -276,11 +300,10 @@ internal sealed class TrayApp : ApplicationContext
     {
         try
         {
-            var tree = ProcessKiller.CollectTree(g.Pids, _scanner.Procs);
+            var tree = CollectConfirmedTree(g);
             int? refused = await Task.Run(() => ProcessKiller.KillElevated(tree));
             if (_exiting) return;
-            if (_card.Visible) RefreshCard();
-            if (refused > 0) _card.MarkFailed(g.Key); // null means the UAC prompt was cancelled: leave the row as it was
+            HandleAdminKillResult(_card, _card.Visible, RefreshCard, g, refused);
         }
         catch (Exception ex) { Log.Write(ex); }
     }
@@ -288,26 +311,36 @@ internal sealed class TrayApp : ApplicationContext
     private void OnRestartExplorer(ProcessGroup g)
     {
         CloseCard();
-        ProcessKiller.RestartExplorer(g.Pids, _scanner.Procs);
+        var pids = ConfirmedRoots(g, _scanner.Procs);
+        if (pids.Count > 0) ProcessKiller.RestartExplorer(pids, _scanner.Procs);
     }
 
     private void ShowMenu(Point at)
     {
+        if (_exiting) return;
         _hover.Stop();
         _miCpuTile.Checked = _settings.ShowCpuTile;
         _miStartup.Checked = Settings.StartsWithWindows();
+        _miCpuTile.Enabled = !_removal.Removing;
+        _miStartup.Enabled = !_removal.Removing;
+        _miRemove.Enabled = !_removal.Removing;
         Native.SetForegroundWindow(_tray.Handle);
         _menu.Show(at);
     }
 
     private void ToggleCpuTile()
     {
+        if (_removal.Removing || _exiting) return;
         _settings.ShowCpuTile = !_settings.ShowCpuTile;
         _settings.Save();
         if (_settings.ShowCpuTile) RenderIcons(); else _cpuIcon.Remove();
     }
 
-    private void ToggleStartup() => Settings.SetStartWithWindows(!Settings.StartsWithWindows());
+    private void ToggleStartup()
+    {
+        if (_removal.Removing || _exiting) return;
+        Settings.SetStartWithWindows(!Settings.StartsWithWindows());
+    }
 
     private static void OpenTaskManager()
     {
@@ -322,16 +355,102 @@ internal sealed class TrayApp : ApplicationContext
             "About Glance", MessageBoxButtons.OK, MessageBoxIcon.None);
     }
 
+    internal sealed class RemovalController
+    {
+        public bool Removing { get; private set; }
+
+        public bool Run(
+            Func<bool> isExiting,
+            Action closeCard,
+            Func<DialogResult> confirm,
+            Func<Settings.RemoveResult> removeAll,
+            Func<Settings.RemoveResult, DialogResult> promptRetry,
+            Action quit,
+            Action? focusActive = null)
+        {
+            if (Removing || isExiting())
+            {
+                focusActive?.Invoke();
+                return false;
+            }
+            Removing = true;
+            try
+            {
+                closeCard();
+                if (confirm() != DialogResult.OK || isExiting()) return false;
+
+                while (true)
+                {
+                    var result = removeAll();
+                    if (isExiting()) return false;
+                    if (result.Succeeded)
+                    {
+                        quit();
+                        return true;
+                    }
+                    if (promptRetry(result) != DialogResult.Retry || isExiting()) return false;
+                }
+            }
+            finally
+            {
+                Removing = false;
+            }
+        }
+    }
+
+    private void FocusRemovalOwner()
+    {
+        if (_removalOwner is { IsDisposed: false } owner)
+        {
+            if (owner.WindowState == FormWindowState.Minimized) owner.WindowState = FormWindowState.Normal;
+            owner.Activate();
+            Native.SetForegroundWindow(owner.Handle);
+        }
+    }
+
+    private DialogResult ShowRemovalDialog(string text, MessageBoxButtons buttons, MessageBoxIcon icon, MessageBoxDefaultButton defaultButton)
+    {
+        var area = (Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen)?.WorkingArea ?? new Rectangle(0, 0, 800, 600);
+        using var owner = new Form
+        {
+            Text = "Remove Glance from this PC",
+            ShowInTaskbar = true,
+            FormBorderStyle = FormBorderStyle.FixedToolWindow,
+            ControlBox = false,
+            StartPosition = FormStartPosition.Manual,
+            Location = new Point(area.Left + area.Width / 2, area.Top + area.Height / 2),
+            Size = new Size(1, 1),
+            Opacity = 0,
+        };
+        _removalOwner = owner;
+        try
+        {
+            owner.Show();
+            Native.SetForegroundWindow(owner.Handle);
+            return MessageBox.Show(owner, text, "Remove Glance from this PC", buttons, icon, defaultButton);
+        }
+        finally
+        {
+            if (_removalOwner == owner) _removalOwner = null;
+        }
+    }
+
     private void RemoveFromPc()
     {
-        var answer = MessageBox.Show(
-            "This turns off Start with Windows, removes Glance from the Start menu, deletes only Glance's own settings, log and preview pictures, and closes it. " +
-            "Your documents and photos are never touched.\n\n" +
-            $"After that you can delete the app file itself:\n{Environment.ProcessPath}",
-            "Remove Glance from this PC", MessageBoxButtons.OKCancel, MessageBoxIcon.None, MessageBoxDefaultButton.Button2);
-        if (answer != DialogResult.OK) return;
-        Settings.RemoveAll();
-        Quit();
+        _removal.Run(
+            isExiting: () => _exiting,
+            closeCard: CloseCard,
+            confirm: () => ShowRemovalDialog(
+                "This turns off Start with Windows, removes Glance from the Start menu, deletes only Glance's own settings, log and preview pictures, and closes it. " +
+                "Your documents and photos are never touched.\n\n" +
+                $"After that you can delete the app file itself:\n{Environment.ProcessPath}",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.None, MessageBoxDefaultButton.Button2),
+            removeAll: Settings.RemoveAll,
+            promptRetry: result => ShowRemovalDialog(
+                Settings.FormatRemoveFailure(result),
+                MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button1),
+            quit: Quit,
+            focusActive: FocusRemovalOwner);
     }
 
     private void StartQuitWatcher()
@@ -354,6 +473,7 @@ internal sealed class TrayApp : ApplicationContext
         if (_exiting) return;
         _exiting = true;
         _tick.Stop(); _bgScan.Stop(); _cardScan.Stop(); _hover.Stop(); _poll.Stop(); _pulse.Stop(); _rescan.Stop();
+        if (_removalOwner is { IsDisposed: false } owner) { try { owner.Close(); } catch { } }
         _card.Hide();
         _ramIcon.Dispose();
         _cpuIcon.Dispose();

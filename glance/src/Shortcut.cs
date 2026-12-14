@@ -32,10 +32,20 @@ internal static class Shortcut
         catch (Exception ex) { Log.Write(ex); }
     }
 
-    public static void Remove()
+    public static void Remove() => TryRemove(out _);
+
+    public static bool TryRemove(out string? error) => TryRemove(Settings.RemovalStore, out error);
+
+    internal static bool TryRemove(IRemovalStore store, out string? error)
     {
-        try { if (File.Exists(LinkPath)) File.Delete(LinkPath); }
-        catch (Exception ex) { Log.Write(ex); }
+        if (!Settings.TryDeletePath(store, LinkPath, out error)) return false;
+        try
+        {
+            if (Instance.IsTest && store.IsDirectoryEmptyAndExists(Instance.ShortcutDir))
+                store.DeleteDirectory(Instance.ShortcutDir);
+        }
+        catch { }
+        return true;
     }
 
     private static string? Target(string lnk)
