@@ -2341,7 +2341,7 @@ class VoiceTool:
                     if base_caret[0] == "strict_win" and now_caret[0] == "strict_win":
                         base_left, base_right = base_caret[2]
                         now_left, now_right = now_caret[2]
-                        if now_right != base_right:
+                        if now_right != base_right and not (base_left == "" and base_right == "\ufffc" and now_right == ""):
                             return False
                         variants = [so_far]
                         crlf = so_far.replace("\n", "\r\n")

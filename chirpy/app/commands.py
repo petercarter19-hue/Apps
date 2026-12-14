@@ -210,15 +210,31 @@ def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
     if clone is None:
         return None
     try:
+        if rng.compare_endpoints(end_id, doc_rng, 0) < 0 or rng.compare_endpoints(end_id, doc_rng, 1) > 0:
+            return None
         if is_backward:
             clone.move_endpoint_by_range(1, rng, end_id)
             moved = clone.move_endpoint_by_unit(0, 0, -(_UIA_OFFSET_CAP + 1))
-            if moved < -_UIA_OFFSET_CAP or clone.compare_endpoints(0, doc_rng, 0) != 0:
+            cmp_start = clone.compare_endpoints(0, doc_rng, 0)
+            if cmp_start < 0:
+                clone.move_endpoint_by_range(0, doc_rng, 0)
+                txt = clone.get_text(_UIA_MAX_RAW_CHARS + 1)
+                if txt is None or len(txt) > _UIA_MAX_RAW_CHARS:
+                    return None
+                return len(txt.encode("utf-16-le", "surrogatepass")) // 2
+            if moved < -_UIA_OFFSET_CAP or cmp_start != 0:
                 return None
             return abs(moved)
         clone.move_endpoint_by_range(0, rng, end_id)
         moved = clone.move_endpoint_by_unit(1, 0, _UIA_OFFSET_CAP + 1)
-        if moved > _UIA_OFFSET_CAP or clone.compare_endpoints(1, doc_rng, 1) != 0:
+        cmp_end = clone.compare_endpoints(1, doc_rng, 1)
+        if cmp_end > 0:
+            clone.move_endpoint_by_range(1, doc_rng, 1)
+            txt = clone.get_text(_UIA_MAX_RAW_CHARS + 1)
+            if txt is None or len(txt) > _UIA_MAX_RAW_CHARS:
+                return None
+            return len(txt.encode("utf-16-le", "surrogatepass")) // 2
+        if moved > _UIA_OFFSET_CAP or cmp_end != 0:
             return None
         return moved
     except Exception:
@@ -228,22 +244,32 @@ def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
             clone.release()
 
 
-def _read_bounded_window_side(rng, is_left):
+def _read_bounded_window_side(rng, is_left, doc_rng=None):
+    if doc_rng is None:
+        return None
     clone = rng.clone()
     if clone is None:
         return None
     try:
         limit = _UIA_CARET_LEFT if is_left else _UIA_CARET_RIGHT
         if is_left:
+            if rng.compare_endpoints(0, doc_rng, 0) < 0 or rng.compare_endpoints(0, doc_rng, 1) > 0:
+                return None
             clone.move_endpoint_by_range(1, rng, 0)
             moved = clone.move_endpoint_by_unit(0, 0, -(limit + 1))
             if moved < -limit:
                 clone.move_endpoint_by_unit(0, 0, 1)
+            if clone.compare_endpoints(0, doc_rng, 0) < 0:
+                clone.move_endpoint_by_range(0, doc_rng, 0)
         else:
+            if rng.compare_endpoints(1, doc_rng, 0) < 0 or rng.compare_endpoints(1, doc_rng, 1) > 0:
+                return None
             clone.move_endpoint_by_range(0, rng, 1)
             moved = clone.move_endpoint_by_unit(1, 0, limit + 1)
             if moved > limit:
                 clone.move_endpoint_by_unit(1, 0, -1)
+            if clone.compare_endpoints(1, doc_rng, 1) > 0:
+                clone.move_endpoint_by_range(1, doc_rng, 1)
         read_cap = limit * 4 + 16
         txt = clone.get_text(read_cap)
         if txt is None or len(txt) >= read_cap:
@@ -297,6 +323,9 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                 unreadable = True
                 break
             try:
+                if doc_rng is not None and (rng.compare_endpoints(0, doc_rng, 0) < 0 or rng.compare_endpoints(1, doc_rng, 1) > 0):
+                    unreadable = True
+                    break
                 if rng.compare_endpoints(0, rng, 1) == 0:
                     if first_collapsed is None:
                         first_collapsed = rng
@@ -311,7 +340,7 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                     continue
                 if hasattr(rng, "move_endpoint_by_unit"):
                     lo = _measure_bounded_offset(rng, 0, doc_rng, is_backward=True)
-                    left_win = _read_bounded_window_side(rng, is_left=True)
+                    left_win = _read_bounded_window_side(rng, is_left=True, doc_rng=doc_rng)
                     if lo is None or left_win is None:
                         sigs.append(None)
                         continue
@@ -349,8 +378,8 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
             elif first_collapsed is not None and hasattr(first_collapsed, "move_endpoint_by_unit"):
                 pos = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=True)
                 end_rem = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=False)
-                left_win = _read_bounded_window_side(first_collapsed, is_left=True)
-                right_win = _read_bounded_window_side(first_collapsed, is_left=False)
+                left_win = _read_bounded_window_side(first_collapsed, is_left=True, doc_rng=doc_rng)
+                right_win = _read_bounded_window_side(first_collapsed, is_left=False, doc_rng=doc_rng)
                 if pos is None or end_rem is None or left_win is None or right_win is None:
                     out["selection_state"] = ("unreadable", None)
                 else:

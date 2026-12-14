@@ -4065,3 +4065,199 @@ def test_rc6_2_usual_words_cache_reflects_updates_with_unchanged_mtime_and_size(
     assert count == 1 and fixed == "Restart the kubernetes cluster.", (
         f"Stale usual_words cache missed same-mtime/same-size update: {fixed!r} (count={count})"
     )
+
+
+def test_rc7_1_chrome_uia_overshoot_clamps_to_doc_and_blocks_wrong_field(monkeypatch):
+    # Models real Chromium Blink UIA behavior from chrome-uia-diag.json:
+    # DocumentRange stays scoped to the focused control, whereas MoveEndpointByUnit walks across
+    # surrounding DOM text outside DocumentRange!
+    page_prefix = "Chrome UIA Probe Fixture\nPrimary textarea\n"  # 42 chars
+    page_suffix = "\n\nSingle-line input\n\ufffc\n\nOther textarea (wrong-field test)\nOther control baseline"  # 81 chars
+    state = {
+        "field": "Hello world",
+        "sel_start": 11,
+        "sel_end": 11,
+        "suffix": page_suffix,
+        "get_calls": [],
+        "runtime_id": ("uia", "primary_ta"),
+    }
+
+    def full_page():
+        return page_prefix + state["field"] + state["suffix"]
+
+    class FakeChromeOvershootRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+
+        def clone(self):
+            return FakeChromeOvershootRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            total = len(full_page())
+            if end_id == 0:
+                nxt = max(0, min(total, self.s + int(count)))
+                delta = nxt - self.s
+                self.s = nxt
+                return delta
+            nxt = max(0, min(total, self.e + int(count)))
+            delta = nxt - self.e
+            self.e = nxt
+            return delta
+
+        def get_text(self, max_len):
+            state["get_calls"].append((self.s, self.e, int(max_len)))
+            assert 0 < max_len <= 16385, f"Unbounded UIA get_text: {max_len}"
+            return full_page()[self.s:self.e][:max_len]
+
+        def release(self):
+            pass
+
+    def probe_chrome(sel_override=None):
+        off0 = len(page_prefix)
+        doc_rng = FakeChromeOvershootRange(off0, off0 + len(state["field"]))
+        if sel_override is None:
+            sel_rng = FakeChromeOvershootRange(off0 + state["sel_start"], off0 + state["sel_end"])
+        else:
+            sel_rng = sel_override
+        t0 = time.perf_counter()
+        res = commands._query_uia_focus_from_objs(
+            runtime_id=state["runtime_id"],
+            is_password=False,
+            is_read_only=False,
+            get_doc_range=lambda: doc_rng,
+            get_sel_ranges=lambda: [sel_rng],
+        )
+        assert (time.perf_counter() - t0) < 0.12
+        return res
+
+    tool = make_tool(monkeypatch)
+
+    # 1. ta_short_end ("Hello world", caret 11): overshoot (-53, +81) must clamp strictly to doc_rng ("Hello world", "")
+    snap_end = probe_chrome()
+    assert snap_end["selection_state"][0] == "none"
+    assert snap_end["selection_state"][1].startswith("caret:11:11:")
+    assert snap_end["caret_window"] == ("Hello world", "")
+    assert "Chrome UIA Probe" not in snap_end["caret_window"][0]
+    assert "Other textarea" not in snap_end["caret_window"][1]
+
+    # 2. ta_short_mid ("Hello world", caret 5)
+    state["sel_start"] = state["sel_end"] = 5
+    snap_mid = probe_chrome()
+    assert snap_mid["selection_state"][1].startswith("caret:5:11:")
+    assert snap_mid["caret_window"] == ("Hello", " world")
+    w_end = verified_win(selection_state=snap_end["selection_state"]) | {"caret_window": snap_end["caret_window"]}
+    w_mid = verified_win(selection_state=snap_mid["selection_state"]) | {"caret_window": snap_mid["caret_window"]}
+    assert tool._destination_problem(w_end, w_mid) == "changed"
+
+    # 3. Repeated 2,000 'A's with overshoot at 600 vs 900 must produce distinct in-field carets!
+    state["field"] = "A" * 2000
+    state["sel_start"] = state["sel_end"] = 600
+    s600 = probe_chrome()
+    state["sel_start"] = state["sel_end"] = 900
+    s900 = probe_chrome()
+    assert s600["selection_state"][1].startswith("caret:600:2000:")
+    assert s900["selection_state"][1].startswith("caret:900:2000:")
+    assert len(s600["caret_window"][0]) == 512 and set(s600["caret_window"][0]) == {"A"}
+    assert "Chrome UIA Probe" not in s600["caret_window"][0]
+    assert tool._destination_problem(
+        verified_win(selection_state=s600["selection_state"]) | {"caret_window": s600["caret_window"]},
+        verified_win(selection_state=s900["selection_state"]) | {"caret_window": s900["caret_window"]},
+    ) == "changed"
+
+    # 4. Selection 560..578 in 628-char field (with prefix overshoot -602): exact verified signature, zero prefix leakage!
+    prefix_560 = ("midword " * 70)[:560]
+    sel_tok = "SELECTED_SPAN_END "
+    tail_50 = ("tail " * 10)[:50]
+    state["field"] = prefix_560 + sel_tok + tail_50
+    state["sel_start"], state["sel_end"] = 560, 578
+    s_sel = probe_chrome()
+    assert s_sel["selection_state"][0] == "selected" and s_sel["selection_state"][1] is not None
+    expected_l_hash = hashlib.sha256(prefix_560[-512:].encode("utf-16-le")).hexdigest()[:12]
+    assert s_sel["selection_state"][1] == f"560:578:{expected_l_hash}:{commands.selection_identity(sel_tok)}"
+    assert s_sel.get("selection_probe_id") == commands.selection_identity(sel_tok)
+
+    # 5. Giant surrounding web page (> _UIA_OFFSET_CAP) around short field still clamps cleanly to doc_rng:
+    state["field"] = "Hello world"
+    state["sel_start"] = state["sel_end"] = 11
+    state["suffix"] = "Z" * 80000
+    snap_huge_page = probe_chrome()
+    assert snap_huge_page["selection_state"][1].startswith("caret:11:11:")
+    assert snap_huge_page["caret_window"] == ("Hello world", "")
+    state["suffix"] = page_suffix
+
+    # 6. Oversized > _UIA_MAX_RAW_CHARS field with overshoot MUST fail closed without truncation:
+    state["field"] = "B" * 30000
+    state["sel_start"] = state["sel_end"] = 20000
+    snap_over = probe_chrome()
+    assert snap_over["selection_state"] == ("unreadable", None)
+
+    # 7. Wrong-field isolation: range outside doc_rng fails closed without reading across fields, and switching control blocks!
+    state["field"] = "Hello world"
+    state["sel_start"] = state["sel_end"] = 11
+    state["get_calls"].clear()
+    wrong_range_after = FakeChromeOvershootRange(len(page_prefix) + len(state["field"]) + 10, len(page_prefix) + len(state["field"]) + 15)
+    snap_outside = probe_chrome(sel_override=wrong_range_after)
+    assert snap_outside["selection_state"] == ("unreadable", None)
+    wrong_collapsed_before = FakeChromeOvershootRange(5, 5)
+    snap_outside_left = probe_chrome(sel_override=wrong_collapsed_before)
+    assert snap_outside_left["selection_state"] == ("unreadable", None)
+
+    # Field switch inside same Chrome HWND:
+    snap_a = probe_chrome()
+    state["runtime_id"] = ("uia", "other_ta")
+    state["field"] = "Other control baseline"
+    state["sel_start"] = state["sel_end"] = 10
+    snap_b = probe_chrome()
+    assert tool._destination_problem(
+        verified_win(field_id=snap_a["field_id"], selection_state=snap_a["selection_state"]),
+        verified_win(field_id=snap_b["field_id"], selection_state=snap_b["selection_state"]),
+    ) == "changed"
+
+    # 8. Empty Chrome <input> ("\ufffc" placeholder) succeeds end-to-end via bitmap Unicode fallback without aborting after 1st char!
+    state["runtime_id"] = ("uia", "inp_empty")
+    state["field"] = "\ufffc"
+    state["sel_start"] = state["sel_end"] = 0
+    cb = FakeClipboard({2: 111222})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool_inp = make_tool(monkeypatch)
+    browser = {
+        "hwnd": 700,
+        "app_path": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+        "title": "Chrome UIA Probe - Google Chrome",
+        "focus": 705,
+        "pid": 500,
+    }
+    monkeypatch.setattr(commands.win32gui, "GetForegroundWindow", lambda: browser["hwnd"])
+    monkeypatch.setattr(commands.win32gui, "GetWindowText", lambda h: browser["title"])
+    monkeypatch.setattr(commands.win32process, "GetWindowThreadProcessId", lambda h: (1, browser["pid"]))
+    monkeypatch.setattr(commands.win32api, "OpenProcess", lambda *a: 123)
+    monkeypatch.setattr(commands.win32process, "GetModuleFileNameEx", lambda *a: browser["app_path"])
+    monkeypatch.setattr(commands, "focus_control", lambda h: browser["focus"])
+    monkeypatch.setattr(commands, "probe_field", lambda focus_hwnd=0: probe_chrome())
+
+    def insert_into_inp(ch, so_far):
+        if state["field"] == "\ufffc":
+            state["field"] = ""
+        pos = state["sel_start"]
+        state["field"] = state["field"][:pos] + ch + state["field"][pos:]
+        state["sel_start"] = state["sel_end"] = pos + 1
+
+    si = wire_fake_send_input(monkeypatch, on_batch=insert_into_inp)
+    dest_inp = tool_inp._front_window()
+    assert dest_inp["caret_window"] == ("", "\ufffc")
+    ok_inp, info_inp = tool_inp._deliver_now_result("Hello", 700, "dictation", dest=dest_inp)
+    assert ok_inp is True and info_inp is None, f"Empty Chrome input Unicode delivery failed: {info_inp}"
+    assert si.text() == "Hello" and state["field"] == "Hello"
+    assert cb.data == {2: 111222} and cb.empty_calls == 0
