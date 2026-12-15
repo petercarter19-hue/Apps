@@ -340,6 +340,64 @@ def _read_bounded_window_side(rng, is_left, doc_rng=None):
             clone.release()
 
 
+def _clamp_zero_gap_doc_end(rng, doc_rng):
+    """Clamp Chrome UIA's zero-gap post-end <textarea> sentinel cleanly back to doc_rng.End."""
+    gap = doc_rng.clone()
+    if gap is None:
+        return None
+    try:
+        gap.move_endpoint_by_range(0, doc_rng, 1)
+        gap.move_endpoint_by_range(1, rng, 1)
+        if gap.get_text(2) != "":
+            return None
+    except Exception:
+        return None
+    finally:
+        if hasattr(gap, "release"):
+            gap.release()
+
+    if hasattr(rng, "move_endpoint_by_unit"):
+        back = rng.clone()
+        if back is None:
+            return None
+        try:
+            back.move_endpoint_by_range(0, rng, 1)
+            back.move_endpoint_by_range(1, rng, 1)
+            moved = back.move_endpoint_by_unit(0, 0, -1)
+            if not (moved < 0 and back.compare_endpoints(0, doc_rng, 1) <= 0):
+                return None
+        except Exception:
+            return None
+        finally:
+            if hasattr(back, "release"):
+                back.release()
+
+    if rng.compare_endpoints(0, doc_rng, 1) > 0:
+        if rng.compare_endpoints(0, rng, 1) != 0:
+            return None
+        clamped = doc_rng.clone()
+        if clamped is None:
+            return None
+        try:
+            clamped.move_endpoint_by_range(0, doc_rng, 1)
+            return clamped
+        except Exception:
+            if hasattr(clamped, "release"):
+                clamped.release()
+            return None
+
+    clamped = rng.clone()
+    if clamped is None:
+        return None
+    try:
+        clamped.move_endpoint_by_range(1, doc_rng, 1)
+        return clamped
+    except Exception:
+        if hasattr(clamped, "release"):
+            clamped.release()
+        return None
+
+
 def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=None, get_doc_range=None, get_sel_ranges=None):
     """Build verified UIA field identity, editability, caret offset, and full range selection state."""
     out = {}
@@ -369,6 +427,7 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
             doc_rng = get_doc_range()
         except Exception:
             doc_rng = None
+    clamped_ranges = []
     try:
         doc_overshoots = False if out.get("is_password") else _doc_range_overshoots(doc_rng)
         sigs = []
@@ -381,6 +440,13 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                 unreadable = True
                 break
             try:
+                if doc_rng is not None and rng.compare_endpoints(0, doc_rng, 0) >= 0 and rng.compare_endpoints(1, doc_rng, 1) > 0:
+                    clamped = _clamp_zero_gap_doc_end(rng, doc_rng)
+                    if clamped is None:
+                        unreadable = True
+                        break
+                    clamped_ranges.append(clamped)
+                    rng = clamped
                 if doc_rng is not None and (rng.compare_endpoints(0, doc_rng, 0) < 0 or rng.compare_endpoints(1, doc_rng, 1) > 0):
                     unreadable = True
                     break
@@ -496,6 +562,9 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
             if len(selected_texts) == 1 and selected_texts[0][0].strip():
                 out["selection_probe_id"] = selected_texts[0][1]
     finally:
+        for cr in clamped_ranges:
+            if hasattr(cr, "release"):
+                cr.release()
         if doc_rng is not None and hasattr(doc_rng, "release"):
             doc_rng.release()
     return out

@@ -5204,4 +5204,199 @@ def test_rc10_n1_n2_timed_card_expiry_clears_tracking_and_teach_preserves_save_f
     assert tool_n2.card_seconds[-1] is None
 
 
+def test_rc11_chrome_zero_gap_post_end_sentinel_and_fail_closed():
+    """Chrome UIA <textarea> places collapsed end caret at a zero-gap post-end sentinel (rng.End > doc_rng.End)."""
+    page_prefix = "PAGE_HEADER\n"
+    page_suffix = "\nPAGE_FOOTER"
+    off0 = len(page_prefix)
+
+    # Coordinate space:
+    #   [0 .. off0)               -> page_prefix
+    #   [off0 .. doc_end)         -> field text (exact characters)
+    #   doc_end                   -> doc_rng.End
+    #   doc_end + sentinel_offset -> Chrome zero-gap post-end sentinel (default +1, zero chars between doc_end and sentinel)
+    #   (doc_end + sentinel_offset ..) -> page_suffix
+    # We use float-like or integer slots with an explicit zero-width sentinel slot at `doc_end + 1` (or multi-slot).
+    state = {
+        "field": "B" * 505,
+        "gap_text": "",           # text returned for [doc_end .. sel_end]
+        "sentinel_slots": 1,      # number of empty sentinel steps past doc_end (1 = Chrome's real zero-gap sentinel)
+        "back_step_zero": False,  # simulate move_endpoint_by_unit returning 0
+        "sel_start": None,
+        "sel_end": None,
+        "live_clones": set(),
+        "doc_released": False,
+    }
+
+    def doc_end():
+        return off0 + len(state["field"])
+
+    class FakeChromeSentinelRange:
+        def __init__(self, s, e, is_clone=False, is_doc=False):
+            self.s, self.e = s, e
+            self._is_clone = is_clone
+            self._is_doc = is_doc
+            self._released = False
+            if is_clone:
+                state["live_clones"].add(id(self))
+
+        def clone(self):
+            return FakeChromeSentinelRange(self.s, self.e, is_clone=True)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            if state["back_step_zero"] and int(count) < 0:
+                return 0
+            de = doc_end()
+            total = de + state["sentinel_slots"] + len(page_suffix)
+            cur = self.s if end_id == 0 else self.e
+            c = int(count)
+            # In real Chrome UIA, stepping 1 char backward from the zero-gap sentinel (de + 1)
+            # steps directly to the last character inside doc_rng (de - 1), yielding moved = -1
+            # and compare_endpoints(0, doc_rng, 1) == -1 (<= 0).
+            # For multi-step past doc_end (sentinel_slots > 1), stepping -1 from de + 2 lands at de + 1 (> de).
+            if c == -1 and cur == de + 1 and state["sentinel_slots"] == 1:
+                nxt = max(0, de - 1)
+                delta = -1
+            elif c == -1 and state.get("force_back_to_doc"):
+                nxt = max(0, de - 1)
+                delta = -1
+            else:
+                nxt = max(0, min(total, cur + c))
+                delta = nxt - cur
+            if end_id == 0:
+                self.s = nxt
+            else:
+                self.e = nxt
+            return delta
+
+        def get_text(self, max_units):
+            assert 0 < max_units <= 16386, f"Unbounded get_text({max_units})"
+            de = doc_end()
+            s, e = self.s, self.e
+            if e <= s:
+                return ""
+            parts = []
+            # Prefix before field
+            if s < off0:
+                parts.append(page_prefix[max(0, s):min(off0, e)])
+            # Field text [off0 .. de)
+            if s < de and e > off0:
+                parts.append(state["field"][max(0, s - off0):min(len(state["field"]), e - off0)])
+            # Gap / sentinel region [de .. de + sentinel_slots)
+            sent_end = de + state["sentinel_slots"]
+            if s < sent_end and e > de:
+                parts.append(state["gap_text"])
+            # Page suffix [sent_end ..)
+            if e > sent_end:
+                parts.append(page_suffix[max(0, s - sent_end):e - sent_end])
+            seg = "".join(parts)
+            raw = seg.encode("utf-16-le", "surrogatepass")
+            cut = min(len(raw), int(max_units) * 2)
+            return raw[:cut].decode("utf-16-le", "surrogatepass")
+
+        def release(self):
+            self._released = True
+            if self._is_clone:
+                state["live_clones"].discard(id(self))
+            if self._is_doc:
+                state["doc_released"] = True
+
+    def run_probe():
+        state["live_clones"].clear()
+        state["doc_released"] = False
+        de = doc_end()
+        sel_s = de + state["sentinel_slots"] if state["sel_start"] is None else state["sel_start"]
+        sel_e = de + state["sentinel_slots"] if state["sel_end"] is None else state["sel_end"]
+        snap = commands._query_uia_focus_from_objs(
+            runtime_id=("uia", "chrome-sentinel-ta"),
+            is_password=False,
+            is_read_only=False,
+            get_doc_range=lambda: FakeChromeSentinelRange(off0, de, is_doc=True),
+            get_sel_ranges=lambda: [FakeChromeSentinelRange(sel_s, sel_e)],
+        )
+        assert state["doc_released"] is True, "doc_rng was not released!"
+        assert not state["live_clones"], f"Leaked cloned COM ranges: {len(state['live_clones'])}"
+        return snap
+
+    # 1. "B" * 505 with Chrome zero-gap post-end collapsed caret -> ACCEPTED as caret:505:505:...
+    state["field"] = "B" * 505
+    state["gap_text"] = ""
+    state["sentinel_slots"] = 1
+    state["sel_start"] = state["sel_end"] = None
+    snap505 = run_probe()
+    assert snap505["selection_state"][0] == "none"
+    assert snap505["selection_state"][1].startswith("caret:505:505:")
+    assert snap505["caret_window"] == ("B" * 505, "")
+
+    # 2. Exact 16,384 UTF-16 ("\U0001F680" + "A" * 16382) with zero-gap post-end sentinel -> ACCEPTED as caret:16384:16384:...
+    state["field"] = "\U0001F680" + ("A" * 16382)
+    snap16384 = run_probe()
+    assert snap16384["selection_state"][0] == "none"
+    assert snap16384["selection_state"][1].startswith("caret:16384:16384:")
+    assert snap16384["caret_window"] == ("A" * 512, "")
+
+    # 3. 16,385 UTF-16 ("\U0001F680" + "A" * 16383) with zero-gap post-end sentinel -> STILL REJECTED!
+    state["field"] = "\U0001F680" + ("A" * 16383)
+    snap16385 = run_probe()
+    assert snap16385["selection_state"] == ("unreadable", None)
+
+    # 4. Non-empty gap past doc_rng.End -> REJECTED!
+    state["field"] = "B" * 505
+    state["gap_text"] = "X"
+    snap_nonempty = run_probe()
+    assert snap_nonempty["selection_state"] == ("unreadable", None)
+    state["gap_text"] = ""
+
+    # 5. Multi-step past doc_rng.End (gap empty, but -1 char still > doc_rng.End) -> REJECTED!
+    state["sentinel_slots"] = 2
+    snap_multistep = run_probe()
+    assert snap_multistep["selection_state"] == ("unreadable", None)
+    state["sentinel_slots"] = 1
+
+    # 5b. Back-step returning moved == 0 -> REJECTED!
+    state["back_step_zero"] = True
+    snap_zero_back = run_probe()
+    assert snap_zero_back["selection_state"] == ("unreadable", None)
+    state["back_step_zero"] = False
+
+    # 6. Non-collapsed selection completely past doc_rng.End -> REJECTED (even if -1 step lands inside doc_rng)!
+    de = doc_end()
+    state["sentinel_slots"] = 2
+    state["sel_start"], state["sel_end"] = de + 1, de + 2
+    snap_past_sel = run_probe()
+    assert snap_past_sel["selection_state"] == ("unreadable", None)
+    state["force_back_to_doc"] = True
+    snap_past_sel_back = run_probe()
+    assert snap_past_sel_back["selection_state"] == ("unreadable", None)
+    state["force_back_to_doc"] = False
+    state["sentinel_slots"] = 1
+
+    # 7. Selection from inside doc_rng to zero-gap post-end sentinel -> CLAMPED cleanly to [6, 11]!
+    state["field"] = "Hello world"
+    de = doc_end()
+    state["sel_start"], state["sel_end"] = off0 + 6, de + 1
+    snap_sel = run_probe()
+    assert snap_sel["selection_state"][0] == "selected"
+    assert snap_sel["selection_state"][1].startswith("6:11:")
+    assert snap_sel["selection_probe_id"] == commands.selection_identity("world")
+
+    # 8. Range starting before doc_rng.Start AND ending past doc_rng.End -> REJECTED!
+    state["sel_start"], state["sel_end"] = off0 - 1, de + 1
+    snap_before = run_probe()
+    assert snap_before["selection_state"] == ("unreadable", None)
+
+
+
 
