@@ -359,12 +359,16 @@ def make_tool(monkeypatch, pasted_list=None):
     t.light = FakeLight()
     t.light.root = SimpleNamespace(destroy=lambda: None)
     t.cards = []
+    t.card_seconds = []
     if pasted_list is not None:
         monkeypatch.setattr(vt, "paste", lambda text: pasted_list.append(text))
     monkeypatch.setattr(
         t,
         "_card",
-        lambda title, body, seconds=60, speak=False, buttons=None: t.cards.append((title, body, buttons or [])),
+        lambda title, body, seconds=60, speak=False, buttons=None: (
+            t.cards.append((title, body, buttons or [])),
+            t.card_seconds.append(seconds),
+        ),
     )
     return t
 
@@ -889,7 +893,6 @@ def wire_fake_send_input(monkeypatch, on_batch=None):
 @pytest.mark.parametrize(
     "initial_clip,fail_get",
     [
-        ({2: 987654}, set()),
         ({15: ("C:\\fake\\file.txt",)}, set()),
         ({13: "Text", 0xC100: b"delayed"}, {0xC100}),
     ],
@@ -926,8 +929,8 @@ def _wire_window_probe_env(monkeypatch, state_fn, probes_log):
 
 
 def test_r2_unicode_fallback_probes_field_per_chunk_allows_caret_and_types_full_text(monkeypatch):
-    # Screenshot on clipboard -> routes through _send_unicode_text!
-    cb = FakeClipboard({2: 555123})
+    # Copied file (CF_HDROP) on clipboard -> routes through _send_unicode_text without touching clipboard!
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     monkeypatch.setattr(vt, "_UNICODE_CHUNK_SIZE", 8)
@@ -985,7 +988,7 @@ def test_r2_unicode_fallback_probes_field_per_chunk_allows_caret_and_types_full_
 
 def test_r2_unicode_fallback_stops_on_changed_browser_field_sharing_same_hwnd_and_native_focus(monkeypatch):
     # Realistic Chrome window: same hwnd, same tab title, AND same Chrome_RenderWidgetHostHWND native focus!
-    cb = FakeClipboard({2: 555123})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     monkeypatch.setattr(vt, "_UNICODE_CHUNK_SIZE", 8)
@@ -1054,7 +1057,7 @@ def test_r2_unicode_fallback_stops_on_changed_browser_field_sharing_same_hwnd_an
     ],
 )
 def test_r2_unicode_fallback_stops_truthfully_when_field_becomes_uncertain_midstream(monkeypatch, uncertain_probe):
-    cb = FakeClipboard({2: 555123})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     monkeypatch.setattr(vt, "_UNICODE_CHUNK_SIZE", 8)
@@ -1099,7 +1102,7 @@ def test_r2_unicode_fallback_stops_truthfully_when_field_becomes_uncertain_midst
 
 
 def test_r2_unicode_fallback_refuses_untrusted_initial_target_and_stops_on_window_switch(monkeypatch):
-    cb = FakeClipboard({2: 555123})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     si = wire_fake_send_input(monkeypatch)
@@ -1983,8 +1986,8 @@ def test_win11_close_clipboard_seq_bump_pastes_restores_and_aborts_on_compete(mo
 
 
 def test_unicode_fallback_sends_single_char_per_sendinput_with_interkey_delay(monkeypatch):
-    # CF_BITMAP triggers Unicode fallback typing without touching the clipboard.
-    cb = FakeClipboard({2: 987654})
+    # CF_HDROP triggers Unicode fallback typing without touching the clipboard.
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     probes = []
@@ -2328,7 +2331,7 @@ def test_final_3_reopen_revalidation_and_single_char_fallback(monkeypatch):
     assert cb.data == {13: "Original"}
 
     # Case B: _send_unicode_text checks focus BEFORE EVERY CHARACTER -> switch after char 1 of "Hello" sends 0 suffix!
-    cb_bmp = FakeClipboard({2: 987654})
+    cb_bmp = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb_bmp)
     tool = make_tool(monkeypatch)
     browser = {
@@ -2638,7 +2641,7 @@ def test_neon_b1_iss_and_sitecustomize_prevent_and_clean_runtime_pycache():
 
 
 def test_neon_b2_unicode_fallback_completes_when_notepad_untitled_tab_renames(monkeypatch):
-    cb = FakeClipboard({2: 987654})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     editor = {
@@ -2873,7 +2876,7 @@ def test_recheck_2_missing_caret_proof_fails_closed(monkeypatch):
         (("none", None), "Hello world", 1),
         (("none", "0:0:init"), "ABCDEFGHIJKLMNOPQRSTUVWX", 17),
     ):
-        cb = FakeClipboard({2: 12345})
+        cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
         wire_fake_clipboard(monkeypatch, cb)
         tool = make_tool(monkeypatch)
         copied = []
@@ -2904,7 +2907,7 @@ def test_recheck_2_missing_caret_proof_fails_closed(monkeypatch):
         assert card_info and card_info[0] == "Cleaned text ready"
 
     # Case E: Asynchronous UIA caret lagging 1-2 chars behind SendInput catches up monotonically and completes!
-    cb_lag = FakeClipboard({2: 12345})
+    cb_lag = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb_lag)
     tool_lag = make_tool(monkeypatch)
     browser_lag = {
@@ -3455,7 +3458,7 @@ def test_rc4b_r3_bounded_uia_window_probe_handles_long_doc_and_aborts_on_lost_ca
     assert over_cap["selection_state"] == ("unreadable", None)
 
     # Wire live VoiceTool Unicode fallback typing into the 100k-char document with 2-char UIA async lag!
-    cb = FakeClipboard({2: 999111})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     browser = {
@@ -3623,7 +3626,7 @@ def test_rc5_1_destination_identity_repeated_text_long_selection_512_crossing_an
 
         def get_text(self, max_len):
             doc_state["get_calls"].append(int(max_len))
-            assert 0 < max_len <= 16385, f"Unbounded get_text: {max_len}"
+            assert 0 < max_len <= 16386, f"Unbounded get_text: {max_len}"
             return doc_state["text"][self.s:self.e][:max_len]
 
         def release(self):
@@ -3675,7 +3678,7 @@ def test_rc5_1_destination_identity_repeated_text_long_selection_512_crossing_an
     # 1c: Transition at exact 512 chars AND Unicode replacement of selection at 50,000 both succeed!
     doc_state["text"] = "a" * 512
     doc_state["sel_start"] = doc_state["sel_end"] = doc_state["caret"] = 512
-    cb = FakeClipboard({2: 987123})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool_512 = make_tool(monkeypatch)
     browser = {
@@ -3908,7 +3911,7 @@ def test_rc5_4_r3b_crlf_multiline_uia_and_long_selection(monkeypatch):
             return delta
 
         def get_text(self, max_len):
-            assert 0 < max_len <= 16385, f"Unbounded get_text: {max_len}"
+            assert 0 < max_len <= 16386, f"Unbounded get_text: {max_len}"
             return "".join(_uia_units(doc_state["text"])[self.s:self.e])[:max_len]
 
         def release(self):
@@ -3938,9 +3941,9 @@ def test_rc5_4_r3b_crlf_multiline_uia_and_long_selection(monkeypatch):
     sel_snap = probe_crlf()
     assert sel_snap["selection_state"][0] == "selected" and sel_snap["selection_state"][1] is not None
 
-    # Dictating 20 newlines + words in middle of CRLF doc via Unicode fallback (screenshot on clipboard):
+    # Dictating 20 newlines + words in middle of CRLF doc via Unicode fallback (CF_HDROP on clipboard):
     doc_state["caret"] = doc_state["sel_start"] = doc_state["sel_end"] = total_units // 2
-    cb = FakeClipboard({2: 444555})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool = make_tool(monkeypatch)
     notepad = {
@@ -4118,7 +4121,7 @@ def test_rc7_1_chrome_uia_overshoot_clamps_to_doc_and_blocks_wrong_field(monkeyp
 
         def get_text(self, max_len):
             state["get_calls"].append((self.s, self.e, int(max_len)))
-            assert 0 < max_len <= 16385, f"Unbounded UIA get_text: {max_len}"
+            assert 0 < max_len <= 16386, f"Unbounded UIA get_text: {max_len}"
             return full_page()[self.s:self.e][:max_len]
 
         def release(self):
@@ -4225,11 +4228,11 @@ def test_rc7_1_chrome_uia_overshoot_clamps_to_doc_and_blocks_wrong_field(monkeyp
         verified_win(field_id=snap_b["field_id"], selection_state=snap_b["selection_state"]),
     ) == "changed"
 
-    # 8. Empty Chrome <input> ("\ufffc" placeholder) succeeds end-to-end via bitmap Unicode fallback without aborting after 1st char!
+    # 8. Empty Chrome <input> ("\ufffc" placeholder) succeeds end-to-end via CF_HDROP Unicode fallback without aborting after 1st char!
     state["runtime_id"] = ("uia", "inp_empty")
     state["field"] = "\ufffc"
     state["sel_start"] = state["sel_end"] = 0
-    cb = FakeClipboard({2: 111222})
+    cb = FakeClipboard({15: ("C:\\fake\\file.txt",)})
     wire_fake_clipboard(monkeypatch, cb)
     tool_inp = make_tool(monkeypatch)
     browser = {
@@ -4260,7 +4263,7 @@ def test_rc7_1_chrome_uia_overshoot_clamps_to_doc_and_blocks_wrong_field(monkeyp
     ok_inp, info_inp = tool_inp._deliver_now_result("Hello", 700, "dictation", dest=dest_inp)
     assert ok_inp is True and info_inp is None, f"Empty Chrome input Unicode delivery failed: {info_inp}"
     assert si.text() == "Hello" and state["field"] == "Hello"
-    assert cb.data == {2: 111222} and cb.empty_calls == 0
+    assert cb.data == {15: ("C:\\fake\\file.txt",)} and cb.empty_calls == 0
 
 
 def test_rc8_1_utf16_bounded_reads_reject_truncated_emoji_prefixes_and_selections(monkeypatch):
@@ -4305,7 +4308,7 @@ def test_rc8_1_utf16_bounded_reads_reject_truncated_emoji_prefixes_and_selection
             return delta
 
         def get_text(self, max_units):
-            assert 0 < max_units <= 16385, f"Unbounded get_text({max_units})"
+            assert 0 < max_units <= 16386, f"Unbounded get_text({max_units})"
             seg = full_page()[self.s:self.e]
             raw = seg.encode("utf-16-le", "surrogatepass")
             return raw[: int(max_units) * 2].decode("utf-16-le", "surrogatepass")
@@ -4397,3 +4400,472 @@ def test_rc8_1_utf16_bounded_reads_reject_truncated_emoji_prefixes_and_selection
     assert s_norm_sel["selection_state"][0] == "selected"
     assert s_norm_sel["selection_state"][1].startswith("2:8:")
     assert s_norm_sel.get("selection_probe_id") == commands.selection_identity(" Hello")
+
+
+# ==============================================================================
+# Chirpy 1.1.1 Dec 14 repairs:
+#   1. Approved screenshot/image-on-clipboard pause & recovery card policy
+#   2. Exact 16,384 UTF-16 emoji Chrome UIA boundary without O(N) step walk
+# ==============================================================================
+
+IMAGE_CARD_MSG = "Your clipboard still has an image. You can try again or replace it with your words."
+
+
+@pytest.mark.parametrize(
+    "image_clip",
+    [
+        {2: 987654},          # CF_BITMAP
+        {8: b"fake-dib"},     # CF_DIB
+        {17: b"fake-dibv5"},  # CF_DIBV5
+        {3: 111222},          # CF_METAFILEPICT
+        {14: 333444},         # CF_ENHMETAFILE
+    ],
+)
+def test_rc9_1_image_on_clipboard_pauses_typing_protects_image_and_offers_approved_controls(
+    monkeypatch, isolated_env, image_clip
+):
+    cb = FakeClipboard(dict(image_clip))
+    wire_fake_clipboard(monkeypatch, cb)
+    si = wire_fake_send_input(monkeypatch)
+    tapped = []
+
+    class RecordingKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            tapped.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", RecordingKb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+
+    vt.CONFIG["keep_history"] = False
+    tool = make_tool(monkeypatch)
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win())
+
+    tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+    run_jobs(tool)
+
+    # Automatic typing MUST pause (0 SendInput, 0 Ctrl+V, 0 EmptyClipboard), image stays intact, zero disk writes!
+    assert si.calls == []
+    assert tapped == []
+    assert cb.empty_calls == 0
+    assert cb.data == image_clip
+    assert not (isolated_env / "history.jsonl").exists()
+    assert not (isolated_env / "usual_words.json").exists()
+
+    # Exact approved message, 3 controls in exact order, and NO 60s auto-expiry!
+    assert len(tool.cards) == 1
+    title, body, buttons = tool.cards[-1]
+    assert body == IMAGE_CARD_MSG
+    assert [label for label, _ in buttons] == ["Retry", "Replace clipboard", "Close"]
+    assert tool.card_seconds[-1] is None
+    assert "Fictional dictation." in tool._pending_recovery.values()
+
+
+def test_rc9_2_image_on_clipboard_retry_replace_close_and_failure_paths(monkeypatch, isolated_env):
+    # 1. Retry while image is STILL on clipboard -> keeps image intact, types nothing, returns False (card stays open!)
+    cb = FakeClipboard({2: 987654})
+    wire_fake_clipboard(monkeypatch, cb)
+    si = wire_fake_send_input(monkeypatch)
+    tapped = []
+
+    class RecordingKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            tapped.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", RecordingKb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+
+    vt.CONFIG["keep_history"] = False
+    tool = make_tool(monkeypatch)
+    state = {"win": verified_win()}
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(state["win"]))
+
+    tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+    run_jobs(tool)
+    assert len(tool.cards) == 1
+    btns = button_map(tool.cards[-1])
+
+    closed = []
+    assert vt._run_card_action(lambda: closed.append("closed"), btns["Retry"]) is False
+    assert closed == []
+    assert cb.data == {2: 987654}
+    assert cb.empty_calls == 0
+    assert tapped == [] and si.calls == []
+    assert "Fictional dictation." in tool._pending_recovery.values()
+
+    # 2. Clear the image (user pasted screenshot and copied plain text) -> Retry delivers cleanly & closes card!
+    cb.data = {13: "Plain text after screenshot"}
+    cb.seq += 1
+    assert vt._run_card_action(lambda: closed.append("closed"), btns["Retry"]) is True
+    assert closed == ["closed"]
+    assert tapped == ["v"]
+    assert cb.data == {13: "Plain text after screenshot"}
+    assert tool._pending_recovery == {}
+    assert not (isolated_env / "history.jsonl").exists()
+
+    # 3. Retry after clearing image when target window switched -> NEVER types into wrong app, shows Copy card (no expiry)!
+    tapped.clear()
+    tool.cards.clear()
+    tool.card_seconds.clear()
+    cb.data = {2: 555666}
+    cb.seq += 1
+    tool._handle("trigger", tool.triggers[ALT], True, 3.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 4.0)
+    run_jobs(tool)
+    assert len(tool.cards) == 1
+    btns_switch = button_map(tool.cards[-1])
+    cb.data = {13: "Cleared image"}
+    cb.seq += 1
+    state["win"] = verified_win(hwnd=99, title="Other App")
+    closed_sw = []
+    assert vt._run_card_action(lambda: closed_sw.append("closed"), btns_switch["Retry"]) is False
+    assert closed_sw == []
+    assert tapped == []
+    assert len(tool.cards) == 2
+    assert tool.cards[-1][0] == "Not typed: you switched windows"
+    assert tool.card_seconds[-1] is None
+    assert "Copy" in button_map(tool.cards[-1])
+    assert button_map(tool.cards[-1])["Copy"]() is True
+    assert cb.data.get(13) == "Fictional dictation."
+    assert tool._pending_recovery == {}
+
+    # 4. Replace clipboard failure keeps words in memory and card OPEN; subsequent Replace clipboard succeeds & clears memory!
+    state["win"] = verified_win(hwnd=10, title="Draft")
+    tool.cards.clear()
+    tool.card_seconds.clear()
+    cb.data = {2: 777888}
+    cb.seq += 1
+    tool._handle("trigger", tool.triggers[ALT], True, 5.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 6.0)
+    run_jobs(tool)
+    btns_rep = button_map(tool.cards[-1])
+
+    orig_set_text = cb.set_text
+    monkeypatch.setattr(vt.win32clipboard, "SetClipboardText", lambda *a: (_ for _ in ()).throw(OSError("write failed")))
+    closed_rep = []
+    assert vt._run_card_action(lambda: closed_rep.append("closed"), btns_rep["Replace clipboard"]) is False
+    assert closed_rep == []
+    assert "Fictional dictation." in tool._pending_recovery.values()
+
+    monkeypatch.setattr(vt.win32clipboard, "SetClipboardText", orig_set_text)
+    assert vt._run_card_action(lambda: closed_rep.append("closed"), btns_rep["Replace clipboard"]) is True
+    assert closed_rep == ["closed"]
+    assert cb.data.get(13) == "Fictional dictation."
+    assert 2 not in cb.data
+    assert tool._pending_recovery == {}
+
+    # 5. Close discards in-memory recovery text, leaves image untouched, writes nothing to disk!
+    tool.cards.clear()
+    cb.data = {2: 123987}
+    cb.seq += 1
+    cb.empty_calls = 0
+    tool._handle("trigger", tool.triggers[ALT], True, 7.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 8.0)
+    run_jobs(tool)
+    assert "Fictional dictation." in tool._pending_recovery.values()
+    button_map(tool.cards[-1])["Close"]()
+    assert tool._pending_recovery == {}
+    assert cb.data == {2: 123987}
+    assert cb.empty_calls == 0
+    assert not (isolated_env / "history.jsonl").exists()
+
+
+def test_rc9_3_history_on_vs_off_unsaved_expiry_result_card_and_clean_quit(monkeypatch, isolated_env):
+    # 1. History ON with image on clipboard: saves to History normally AND pauses typing with no-expiry card!
+    cb = FakeClipboard({2: 444111})
+    wire_fake_clipboard(monkeypatch, cb)
+    vt.CONFIG["keep_history"] = True
+    tool = make_tool(monkeypatch)
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win())
+
+    tool._handle("trigger", tool.triggers[ALT], True, 1.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 2.0)
+    run_jobs(tool)
+    assert (isolated_env / "history.jsonl").is_file()
+    assert "Fictional dictation." in (isolated_env / "history.jsonl").read_text(encoding="utf-8")
+    assert tool.cards[-1][1] == IMAGE_CARD_MSG
+    assert tool.card_seconds[-1] is None
+
+    # 2. Other unsaved recovery cards when History is OFF (e.g. window switched) also do NOT auto-expire after 60s!
+    vt.CONFIG["keep_history"] = False
+    cb.data = {13: "Normal text"}
+    cb.seq += 1
+    tool.cards.clear()
+    tool.card_seconds.clear()
+    state = {"hwnd": 10}
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win(hwnd=state["hwnd"]))
+    tool._handle("trigger", tool.triggers[ALT], True, 3.0)
+    tool._handle("trigger", tool.triggers[ALT], False, 4.0)
+    state["hwnd"] = 20
+    run_jobs(tool)
+    assert tool.cards and tool.cards[-1][0] == "Not typed: you switched windows"
+    assert tool.card_seconds[-1] is None
+
+    # 3. ResultCard.show(seconds=None) schedules ZERO after() timers; seconds=60 schedules 60000ms timer;
+    #    and replacing a card inside an action does NOT close the newly shown replacement card!
+    import win32gui
+
+    after_calls = []
+    destroyed = []
+
+    class FakeCardWidget:
+        def __init__(self, parent=None, **kw):
+            self.parent, self.kw, self.children = parent, kw, []
+            if parent is not None:
+                parent.children.append(self)
+
+        def pack(self, **kw): return self
+        def configure(self, **kw): pass
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def update_idletasks(self): pass
+        def update(self): pass
+        def geometry(self, g): pass
+        def winfo_reqwidth(self): return 320
+        def winfo_reqheight(self): return 120
+        def winfo_id(self): return 42
+        def after(self, ms, fn): after_calls.append((ms, fn))
+        def destroy(self): destroyed.append(self)
+
+    fake_tk = SimpleNamespace(Toplevel=FakeCardWidget, Frame=FakeCardWidget, Label=FakeCardWidget, Button=FakeCardWidget)
+    monkeypatch.setattr(vt, "tk", fake_tk)
+    monkeypatch.setattr(vt.screen_layout, "work_area_and_dpi", lambda: ((0, 0, 1920, 1040), 96))
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "GetParent", lambda h: 0)
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda h, i: 0)
+    monkeypatch.setattr(win32gui, "SetWindowLong", lambda h, i, v: 0)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+
+    card = vt.ResultCard(FakeCardWidget())
+    card.show("No expiry", IMAGE_CARD_MSG, buttons=[("Retry", lambda: False), ("Close", lambda: None)], seconds=None)
+    assert after_calls == [], "seconds=None must NEVER schedule an auto-expiry timer"
+    card.show("With expiry", "Body", buttons=[("Close", lambda: None)], seconds=60)
+    assert len(after_calls) == 1 and after_calls[0][0] == 60000
+
+    # Action that replaces the card and returns True must NOT destroy the new replacement card:
+    def replace_card():
+        card.show("Replacement", "Kept open", buttons=[("Close", lambda: None)], seconds=None)
+        return True
+
+    card.show("First", "Body", buttons=[("Retry", replace_card), ("Close", lambda: None)], seconds=None)
+    first_win = card.win
+    # Find the Retry button command:
+    retry_btn = next(b for f in first_win.children for row in f.children for b in row.children if b.kw.get("text") == "Retry")
+    retry_btn.kw["command"]()
+    assert card.win is not None and card.win is not first_win
+    assert card.win not in destroyed
+
+    # 4. Shutdown (_quit) closes active card and clears in-memory recovery cleanly with zero hangs!
+    tool.card = card
+    tool._pending_recovery[99] = "Held in memory"
+    tool._quit()
+    assert tool._pending_recovery == {}
+    assert tool._active_copy_token is None
+    assert card.win is None
+
+
+def test_rc9_4_chrome_utf16_exact_16384_boundary_skips_long_unit_walk_and_rejects_16385(monkeypatch):
+    # Models real Chromium Blink UIA where DocumentRange is scoped to <textarea> and MoveEndpointByUnit
+    # overshoots into surrounding DOM (and is slow/capped on 16,384 character steps!).
+    page_prefix = "Chirpy synthetic editing fixture\nDictation draft\n"
+    page_suffix = "\nIndependent draft\nKeep this line."
+    state = {
+        "field": "\U0001F680" + ("A" * 16382),  # 16,383 chars == 16,384 UTF-16 code units!
+        "sel_start": 16383,
+        "sel_end": 16383,
+        "move_unit_steps": 0,
+        "surrogate_safe_trunc": False,
+        "trailing_layout_nl": False,
+    }
+
+    def full_page():
+        tail = "\n" if state["trailing_layout_nl"] else ""
+        return page_prefix + state["field"] + tail + page_suffix
+
+    class FakeChromeBoundaryRange:
+        def __init__(self, s, e):
+            self.s, self.e = s, e
+
+        def clone(self):
+            return FakeChromeBoundaryRange(self.s, self.e)
+
+        def compare_endpoints(self, src_end, target, target_end):
+            a = self.s if src_end == 0 else self.e
+            b = target.s if target_end == 0 else target.e
+            return -1 if a < b else (1 if a > b else 0)
+
+        def move_endpoint_by_range(self, end_id, target, target_end):
+            val = target.s if target_end == 0 else target.e
+            if end_id == 0:
+                self.s = val
+            else:
+                self.e = val
+
+        def move_endpoint_by_unit(self, end_id, unit, count):
+            total = len(full_page())
+            if end_id == 0:
+                nxt = max(0, min(total, self.s + int(count)))
+                delta = nxt - self.s
+                self.s = nxt
+            else:
+                nxt = max(0, min(total, self.e + int(count)))
+                delta = nxt - self.e
+                self.e = nxt
+            state["move_unit_steps"] += abs(delta)
+            return delta
+
+        def get_text(self, max_units):
+            assert 0 < max_units <= 16386, f"Unbounded get_text({max_units})"
+            seg = full_page()[self.s:self.e]
+            raw = seg.encode("utf-16-le", "surrogatepass")
+            cut = min(len(raw), int(max_units) * 2)
+            if state["surrogate_safe_trunc"] and cut < len(raw) and cut >= 2:
+                last_unit = int.from_bytes(raw[cut - 2:cut], "little")
+                if 0xD800 <= last_unit <= 0xDBFF:
+                    cut -= 2  # Never emit lone high surrogate at truncation boundary
+            return raw[:cut].decode("utf-16-le", "surrogatepass")
+
+        def release(self):
+            pass
+
+    def probe():
+        state["move_unit_steps"] = 0
+        off0 = len(page_prefix)
+        doc_len = len(state["field"]) + (1 if state["trailing_layout_nl"] else 0)
+        return commands._query_uia_focus_from_objs(
+            runtime_id=("uia", "chrome-ta"),
+            is_password=False,
+            is_read_only=False,
+            get_doc_range=lambda: FakeChromeBoundaryRange(off0, off0 + doc_len),
+            get_sel_ranges=lambda: [FakeChromeBoundaryRange(off0 + state["sel_start"], off0 + state["sel_end"])],
+        )
+
+    # 1. Exact 16,384 UTF-16 code units ("\U0001F680" + "A" * 16382): ACCEPTED without walking 16k chars!
+    snap_ok = probe()
+    assert snap_ok["selection_state"][0] == "none"
+    assert snap_ok["selection_state"][1].startswith("caret:16384:16384:")
+    assert snap_ok["caret_window"] == ("A" * 512, "")
+    assert state["move_unit_steps"] <= 4, f"Must not walk 16k chars with MoveEndpointByUnit, walked {state['move_unit_steps']}"
+
+    # 2. Exact 16,384 UTF-16 prefix with Chrome trailing layout '\n' after caret -> ACCEPTED as caret:16384:16385!
+    state["trailing_layout_nl"] = True
+    snap_nl = probe()
+    assert snap_nl["selection_state"][0] == "none"
+    assert snap_nl["selection_state"][1].startswith("caret:16384:16385:")
+    assert snap_nl["caret_window"] == ("A" * 512, "\n")
+    state["trailing_layout_nl"] = False
+
+    # 3. 16,385 UTF-16 code units ("\U0001F680" + "A" * 16383): REJECTED (fails closed)!
+    state["field"] = "\U0001F680" + ("A" * 16383)
+    state["sel_start"] = state["sel_end"] = len(state["field"])
+    snap_over = probe()
+    assert snap_over["selection_state"] == ("unreadable", None)
+    assert state["move_unit_steps"] <= 4
+
+    # 4. Surrogate-pair boundary defense: ("A" * 16384) + "\U0001F680" (16,386 UTF-16 units) MUST STILL fail closed
+    #    even when provider avoids splitting the surrogate pair at odd cut lengths!
+    state["surrogate_safe_trunc"] = True
+    state["field"] = ("A" * 16384) + "\U0001F680"
+    state["sel_start"] = state["sel_end"] = len(state["field"])
+    snap_surr = probe()
+    assert snap_surr["selection_state"] == ("unreadable", None)
+    state["surrogate_safe_trunc"] = False
+
+    # 5. Selection collision check past cap (17,000 vs 18,000): both return ("selected", None) with <= 4 unit steps!
+    state["field"] = "\U0001F680" + ("A" * 20000)
+    state["sel_start"], state["sel_end"] = 17000, 17004
+    s17 = probe()
+    assert s17["selection_state"] == ("selected", None) and state["move_unit_steps"] <= 4
+    state["sel_start"], state["sel_end"] = 18000, 18004
+    s18 = probe()
+    assert s18["selection_state"] == ("selected", None) and state["move_unit_steps"] <= 4
+
+
+def test_rc9_5_image_card_protected_from_late_restore_fail_png_format_and_teach(monkeypatch, isolated_env):
+    # 1. Registered PNG format pauses automatic typing just like CF_BITMAP/CF_DIB/CF_DIBV5!
+    cb_png = FakeClipboard({vt._cf_png: b"\x89PNG\r\n\x1a\nfake"})
+    wire_fake_clipboard(monkeypatch, cb_png)
+    si = wire_fake_send_input(monkeypatch)
+    tool_png = make_tool(monkeypatch)
+    monkeypatch.setattr(tool_png, "_front_window", lambda: verified_win())
+    ok_png, _ = tool_png._deliver_now_result("PNG guarded words", 10, "dictation", dest=verified_win())
+    assert ok_png is False
+    assert si.calls == []
+    assert cb_png.empty_calls == 0
+    assert tool_png.cards[-1][1] == IMAGE_CARD_MSG
+    assert [lbl for lbl, _ in tool_png.cards[-1][2]] == ["Retry", "Replace clipboard", "Close"]
+    assert tool_png.card_seconds[-1] is None
+
+    # 2. Late _on_restore_failed from Dictation 1 MUST NOT overwrite Dictation 2's active image-on-clipboard card!
+    tool_iso = make_tool(monkeypatch)
+    cb_iso = FakeClipboard({13: "Orig"})
+    wire_fake_clipboard(monkeypatch, cb_iso)
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.04,))
+    real_sleep = time.sleep
+    monkeypatch.setattr(vt.time, "sleep", lambda s: real_sleep(0.002) if s < 0.1 else None)
+
+    class FailFirstRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_iso.open_errors = [OSError("locked")] * 80
+
+    monkeypatch.setattr(vt.keyboard, "Controller", FailFirstRestoreKb)
+    monkeypatch.setattr(tool_iso, "_front_window", lambda: verified_win(hwnd=10))
+    ok1, _ = tool_iso._deliver_now_result("First dictated", 10, "dictation", dest=verified_win(hwnd=10))
+    assert ok1 is True
+
+    # Dictation 2 arrives with an image on the clipboard:
+    cb_iso.open_errors.clear()
+    cb_iso.data = {2: 999888}
+    cb_iso.seq += 1
+    ok2, _ = tool_iso._deliver_now_result("Protected words", 10, "dictation", dest=verified_win(hwnd=10))
+    assert ok2 is False
+    cards_before = len(tool_iso.cards)
+    assert tool_iso.cards[-1][1] == IMAGE_CARD_MSG
+    vt.wait_pending_restores(timeout=1.0)
+    assert len(tool_iso.cards) == cards_before, "Late restore fail must NOT overwrite active image-on-clipboard card"
+
+    # 3. Teach a word with an image on the clipboard: saves fix, keeps image intact, shows approved image card!
+    tool_teach = make_tool(monkeypatch)
+    cb_teach = FakeClipboard({2: 314159})
+    wire_fake_clipboard(monkeypatch, cb_teach)
+    monkeypatch.setattr(vt, "bring_to_front", lambda hwnd, tries=10: True)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    ctx_teach = dict(
+        verified_win(selection_state=("selected", "0:9:orig")),
+        selection="kubernets",
+        selection_id=commands.selection_identity("kubernets"),
+        selection_probe_id=commands.selection_identity("kubernets"),
+    )
+    monkeypatch.setattr(tool_teach, "_front_window", lambda: dict(ctx_teach))
+    monkeypatch.setattr(tool_teach, "_recopy_selection", lambda target_pid=0, expected_probe=None, status=None: "kubernets")
+    tool_teach._learn_typed("kubernets", "Kubernetes", 10, "kubernets", context=ctx_teach)
+
+    assert corrections.load() == [("kubernets", "Kubernetes")]
+    assert cb_teach.data == {2: 314159}
+    assert cb_teach.empty_calls == 0
+    assert tool_teach.cards[-1][1] == IMAGE_CARD_MSG
+    assert [lbl for lbl, _ in tool_teach.cards[-1][2]] == ["Retry", "Replace clipboard", "Close"]
+    assert tool_teach.card_seconds[-1] is None
+    assert button_map(tool_teach.cards[-1])["Replace clipboard"]() is True
+    assert cb_teach.data.get(13) == "Kubernetes"
+
+

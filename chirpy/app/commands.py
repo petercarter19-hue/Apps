@@ -208,13 +208,60 @@ def _short_u16_hash(text):
 
 
 def _read_bounded_u16_text(rng, max_units=_UIA_MAX_RAW_CHARS):
-    txt = rng.get_text(max_units + 1)
+    txt = rng.get_text(max_units + 2)
     if txt is None:
         return None, None
     u16 = _u16_len(txt)
     if u16 > max_units:
         return None, None
     return txt, u16
+
+
+def _doc_range_overshoots(doc_rng):
+    if doc_rng is None or not hasattr(doc_rng, "move_endpoint_by_unit"):
+        return False
+    for is_backward in (True, False):
+        probe = doc_rng.clone()
+        if probe is None:
+            continue
+        try:
+            if is_backward:
+                probe.move_endpoint_by_range(1, doc_rng, 0)
+                moved = probe.move_endpoint_by_unit(0, 0, -1)
+                if moved < 0 and probe.compare_endpoints(0, doc_rng, 0) < 0:
+                    return True
+            else:
+                probe.move_endpoint_by_range(0, doc_rng, 1)
+                moved = probe.move_endpoint_by_unit(1, 0, 1)
+                if moved > 0 and probe.compare_endpoints(1, doc_rng, 1) > 0:
+                    return True
+        except Exception:
+            pass
+        finally:
+            if hasattr(probe, "release"):
+                probe.release()
+    return False
+
+
+def _read_clamped_doc_span(rng, end_id, doc_rng, is_backward):
+    if doc_rng is None:
+        return None, None
+    clone = doc_rng.clone()
+    if clone is None:
+        return None, None
+    try:
+        if rng.compare_endpoints(end_id, doc_rng, 0) < 0 or rng.compare_endpoints(end_id, doc_rng, 1) > 0:
+            return None, None
+        if is_backward:
+            clone.move_endpoint_by_range(1, rng, end_id)
+        else:
+            clone.move_endpoint_by_range(0, rng, end_id)
+        return _read_bounded_u16_text(clone)
+    except Exception:
+        return None, None
+    finally:
+        if hasattr(clone, "release"):
+            clone.release()
 
 
 def _measure_bounded_offset(rng, end_id, doc_rng, is_backward):
@@ -323,6 +370,7 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
         except Exception:
             doc_rng = None
     try:
+        doc_overshoots = False if out.get("is_password") else _doc_range_overshoots(doc_rng)
         sigs = []
         selected_texts = []
         unreadable = False
@@ -349,12 +397,19 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
                     sigs.append(None)
                     continue
                 if hasattr(rng, "move_endpoint_by_unit"):
-                    lo = _measure_bounded_offset(rng, 0, doc_rng, is_backward=True)
-                    left_win = _read_bounded_window_side(rng, is_left=True, doc_rng=doc_rng)
-                    if lo is None or left_win is None:
-                        sigs.append(None)
-                        continue
-                    _, p_hash = _short_u16_hash(left_win[1])
+                    if doc_overshoots:
+                        prefix_txt, lo = _read_clamped_doc_span(rng, 0, doc_rng, is_backward=True)
+                        if prefix_txt is None or lo is None:
+                            sigs.append(None)
+                            continue
+                        _, p_hash = _short_u16_hash(prefix_txt[-_UIA_CARET_LEFT:])
+                    else:
+                        lo = _measure_bounded_offset(rng, 0, doc_rng, is_backward=True)
+                        left_win = _read_bounded_window_side(rng, is_left=True, doc_rng=doc_rng)
+                        if lo is None or left_win is None:
+                            sigs.append(None)
+                            continue
+                        _, p_hash = _short_u16_hash(left_win[1])
                 else:
                     if doc_rng is None:
                         sigs.append(None)
@@ -385,19 +440,32 @@ def _query_uia_focus_from_objs(runtime_id="", is_password=None, is_read_only=Non
             if out.get("is_password"):
                 out["selection_state"] = ("none", None)
             elif first_collapsed is not None and hasattr(first_collapsed, "move_endpoint_by_unit"):
-                pos = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=True)
-                end_rem = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=False)
-                left_win = _read_bounded_window_side(first_collapsed, is_left=True, doc_rng=doc_rng)
-                right_win = _read_bounded_window_side(first_collapsed, is_left=False, doc_rng=doc_rng)
-                if pos is None or end_rem is None or left_win is None or right_win is None:
-                    out["selection_state"] = ("unreadable", None)
+                if doc_overshoots:
+                    prefix_txt, pos = _read_clamped_doc_span(first_collapsed, 0, doc_rng, is_backward=True)
+                    suffix_txt, end_rem = _read_clamped_doc_span(first_collapsed, 0, doc_rng, is_backward=False)
+                    if prefix_txt is None or suffix_txt is None or pos is None or end_rem is None:
+                        out["selection_state"] = ("unreadable", None)
+                    else:
+                        left_txt = prefix_txt[-_UIA_CARET_LEFT:]
+                        right_txt = suffix_txt[:_UIA_CARET_RIGHT]
+                        _, l_hash = _short_u16_hash(left_txt)
+                        _, r_hash = _short_u16_hash(right_txt)
+                        out["selection_state"] = ("none", f"caret:{pos}:{pos + end_rem}:{l_hash}:{r_hash}")
+                        out["caret_window"] = (left_txt, right_txt)
                 else:
-                    _, left_txt = left_win
-                    _, right_txt = right_win
-                    _, l_hash = _short_u16_hash(left_txt)
-                    _, r_hash = _short_u16_hash(right_txt)
-                    out["selection_state"] = ("none", f"caret:{pos}:{pos + end_rem}:{l_hash}:{r_hash}")
-                    out["caret_window"] = (left_txt, right_txt)
+                    pos = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=True)
+                    end_rem = _measure_bounded_offset(first_collapsed, 0, doc_rng, is_backward=False)
+                    left_win = _read_bounded_window_side(first_collapsed, is_left=True, doc_rng=doc_rng)
+                    right_win = _read_bounded_window_side(first_collapsed, is_left=False, doc_rng=doc_rng)
+                    if pos is None or end_rem is None or left_win is None or right_win is None:
+                        out["selection_state"] = ("unreadable", None)
+                    else:
+                        _, left_txt = left_win
+                        _, right_txt = right_win
+                        _, l_hash = _short_u16_hash(left_txt)
+                        _, r_hash = _short_u16_hash(right_txt)
+                        out["selection_state"] = ("none", f"caret:{pos}:{pos + end_rem}:{l_hash}:{r_hash}")
+                        out["caret_window"] = (left_txt, right_txt)
             elif first_collapsed is not None and doc_rng is not None:
                 prefix_rng = doc_rng.clone()
                 if prefix_rng is None:
