@@ -191,7 +191,7 @@ _cf_no_history = win32clipboard.RegisterClipboardFormat("CanIncludeInClipboardHi
 _cf_paste_owner = win32clipboard.RegisterClipboardFormat("ChirpyTemporaryPasteOwner")
 _cf_png = win32clipboard.RegisterClipboardFormat("PNG")
 _SEND_INPUT_LOCK = threading.RLock()
-_IMAGE_CLIPBOARD_FORMATS = {2, 3, 8, 14, 17} | ({_cf_png} if _cf_png else set())  # CF_BITMAP, CF_METAFILEPICT, CF_DIB, CF_ENHMETAFILE, CF_DIBV5, PNG
+_IMAGE_CLIPBOARD_FORMATS = {2, 3, 6, 8, 14, 17} | ({_cf_png} if _cf_png else set())  # CF_BITMAP, CF_METAFILEPICT, CF_TIFF, CF_DIB, CF_ENHMETAFILE, CF_DIBV5, PNG
 _NON_TEXT_CLIPBOARD_FORMATS = _IMAGE_CLIPBOARD_FORMATS | {15}  # plus CF_HDROP
 IMAGE_CLIPBOARD_TITLE = "Not typed: clipboard has an image"
 IMAGE_CLIPBOARD_BODY = "Your clipboard still has an image. You can try again or replace it with your words."
@@ -208,6 +208,15 @@ def _open_clipboard():
             time.sleep(0.02)
     win32clipboard.OpenClipboard()
 
+def _clipboard_has_image_available():
+    for fmt in _IMAGE_CLIPBOARD_FORMATS:
+        try:
+            if win32clipboard.IsClipboardFormatAvailable(fmt):
+                return True
+        except Exception:
+            pass
+    return False
+
 def _open_clipboard_has_image():
     fmt = win32clipboard.EnumClipboardFormats(0)
     while fmt:
@@ -220,11 +229,11 @@ def clipboard_has_image():
     try:
         _open_clipboard()
     except Exception:
-        return False
+        return _clipboard_has_image_available()
     try:
         return _open_clipboard_has_image()
     except Exception:
-        return False
+        return _clipboard_has_image_available()
     finally:
         try:
             win32clipboard.CloseClipboard()
@@ -582,6 +591,8 @@ def paste(text, should_continue=None, on_restore_failed=None):
         try:
             _open_clipboard()
         except Exception:
+            if _clipboard_has_image_available():
+                return "clipboard_image"
             return _send_unicode_text(text, should_continue=should_continue)
         installed = False
         needs_restore = False
@@ -944,8 +955,9 @@ class ResultCard:
     def __init__(self, root):
         self.root = root
         self.win = None
+        self._token = None
 
-    def show(self, title, body, buttons=None, seconds=60):
+    def show(self, title, body, buttons=None, seconds=60, on_expire=None, token=None):
 
         import win32gui
         previous = win32gui.GetForegroundWindow()
@@ -955,6 +967,7 @@ class ResultCard:
         def s(n):
             return screen_layout.scaled(n, dpi)
         win = self.win = tk.Toplevel(self.root)
+        self._token = token
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.configure(bg=self.BG)
@@ -989,7 +1002,19 @@ class ResultCard:
             except Exception:
                 pass
         if seconds is not None and seconds > 0:
-            win.after(int(seconds * 1000), close_this)
+            def _expire_this(shown=win, cb=on_expire):
+                if self.win is shown:
+                    self.close()
+                    if cb is not None:
+                        try:
+                            cb()
+                        except Exception:
+                            log.exception("result card expire callback failed")
+            win.after(int(seconds * 1000), _expire_this)
+
+    def close_if_token(self, token):
+        if self.win is not None and self._token == token:
+            self.close()
 
     def close(self):
         if self.win is not None:
@@ -998,6 +1023,7 @@ class ResultCard:
             except Exception:
                 pass
             self.win = None
+        self._token = None
 
 IDLE, HOLDING, TAP_WAIT, LOCKED, TEACH = "idle", "holding", "tap_wait", "locked", "teach"
 
@@ -1198,6 +1224,12 @@ class VoiceTool:
         self._last_restore_pending = False
         self._hook_restarted_at = float("-inf")
         self._physical_ctrl_vks = set()
+        self._card_lock = threading.RLock()
+        self._delivery_lock = threading.Lock()
+        self._pasting_lock = threading.Lock()
+        self._pasting_count = 0
+        self._pasting_override = False
+        self._retry_thread = None
         self._card_token_seq = 0
         self._active_copy_token = None
         self._pending_recovery = {}
@@ -1490,8 +1522,9 @@ class VoiceTool:
                     notice("Chirpy could not put your earlier clipboard back before closing.")
                 except Exception:
                     log.exception("could not show the clipboard-restore warning on quit")
-        self._pending_recovery.clear()
-        self._active_copy_token = None
+        with self._card_lock:
+            self._pending_recovery.clear()
+            self._active_copy_token = None
         try:
             if self.card is not None:
                 self.card.close()
@@ -1509,10 +1542,10 @@ class VoiceTool:
         if self.light is not None:
             self.light.set(state)
 
-    def _card(self, title, body, seconds=60, speak=False, buttons=None):
+    def _card(self, title, body, seconds=60, speak=False, buttons=None, on_expire=None, token=None):
 
         if self.with_ui:
-            self.ui.put(lambda: self.card.show(title, body, buttons=buttons, seconds=seconds))
+            self.ui.put(lambda: self.card.show(title, body, buttons=buttons, seconds=seconds, on_expire=on_expire, token=token))
 
     def _tick(self):
         self._last_tick = time.monotonic()
@@ -1700,7 +1733,31 @@ class VoiceTool:
                 t.tap_deadline = at + CONFIG["double_tap_seconds"]
 
     DAILY_CHECK_SECONDS = 1.5
-    _pasting = False
+
+    @property
+    def _pasting(self):
+        lock = getattr(self, "_pasting_lock", None)
+        if lock is None:
+            return bool(getattr(self, "_pasting_override", False))
+        with lock:
+            return bool(self._pasting_override or self._pasting_count > 0)
+
+    @_pasting.setter
+    def _pasting(self, value):
+        lock = getattr(self, "_pasting_lock", None)
+        if lock is None:
+            self._pasting_override = bool(value)
+            return
+        with lock:
+            self._pasting_override = bool(value)
+
+    def _begin_pasting(self):
+        with self._pasting_lock:
+            self._pasting_count += 1
+
+    def _end_pasting(self):
+        with self._pasting_lock:
+            self._pasting_count = max(0, self._pasting_count - 1)
 
     def _watch_daily(self, check=None, every=None):
 
@@ -1995,6 +2052,8 @@ class VoiceTool:
                 dest=r_dest,
                 kept=r_kept,
                 copy_text=copy_text,
+                title=card_title if card_title == "Couldn't save" else None,
+                extra_note=card_body if card_title == "Couldn't save" else None,
             )
         elif recovery is not None:
             blocked, copy_text = recovery
@@ -2198,94 +2257,143 @@ class VoiceTool:
             return "unchecked"
 
     def _next_card_token(self):
-        self._card_token_seq = getattr(self, "_card_token_seq", 0) + 1
-        return self._card_token_seq
+        with self._card_lock:
+            self._card_token_seq = getattr(self, "_card_token_seq", 0) + 1
+            return self._card_token_seq
 
     def _clear_pending_recovery(self, token=None):
-        pending = getattr(self, "_pending_recovery", None)
-        if pending is None:
-            return
-        if token is None:
-            pending.clear()
-        else:
-            pending.pop(token, None)
+        with self._card_lock:
+            pending = getattr(self, "_pending_recovery", None)
+            if pending is None:
+                return
+            if token is None:
+                pending.clear()
+            else:
+                pending.pop(token, None)
+
+    def _release_card_token(self, tok):
+        with self._card_lock:
+            self._clear_pending_recovery(tok)
+            if getattr(self, "_active_copy_token", None) == tok:
+                self._active_copy_token = None
 
     def _show_tracked_card(self, token, title, body, buttons=None, seconds=60, preserve_other_copy=False, recovery_text=None):
-        active = getattr(self, "_active_copy_token", None)
-        if preserve_other_copy and active not in (None, token):
-            log.warning("preserved active recovery card instead of overwriting with %s", title)
-            return False
-        if active not in (None, token):
-            self._clear_pending_recovery(active)
-        has_recovery = any(label in ("Copy", "Replace clipboard", "Retry") for label, _ in (buttons or ()))
-        wrapped = []
-        for label, action in (buttons or ()):
-            if label in ("Copy", "Replace clipboard"):
-                def _wrapped_copy(fn=action, tok=token):
-                    res = fn()
-                    if res is not False:
-                        self._clear_pending_recovery(tok)
-                        if getattr(self, "_active_copy_token", None) == tok:
-                            self._active_copy_token = None
-                    return res
-                wrapped.append((label, _wrapped_copy))
-            elif label == "Retry":
-                def _wrapped_retry(fn=action, tok=token):
-                    res = fn()
-                    if res is True:
-                        self._clear_pending_recovery(tok)
-                        if getattr(self, "_active_copy_token", None) == tok:
-                            self._active_copy_token = None
-                    return res
-                wrapped.append((label, _wrapped_retry))
-            elif label == "Close":
-                def _wrapped_close(fn=action, tok=token):
-                    self._clear_pending_recovery(tok)
-                    if getattr(self, "_active_copy_token", None) == tok:
-                        self._active_copy_token = None
-                    return fn()
-                wrapped.append((label, _wrapped_close))
+        with self._card_lock:
+            active = getattr(self, "_active_copy_token", None)
+            if preserve_other_copy and active not in (None, token):
+                log.warning("preserved active recovery card instead of overwriting with %s", title)
+                return False
+            if active not in (None, token):
+                self._clear_pending_recovery(active)
+            has_recovery = any(label in ("Copy", "Replace clipboard", "Retry") for label, _ in (buttons or ()))
+            wrapped = []
+            for label, action in (buttons or ()):
+                if label in ("Copy", "Replace clipboard"):
+                    def _wrapped_copy(fn=action, tok=token):
+                        res = fn()
+                        if res is not False:
+                            self._release_card_token(tok)
+                        return res
+                    wrapped.append((label, _wrapped_copy))
+                elif label == "Retry":
+                    def _wrapped_retry(fn=action, tok=token):
+                        res = fn()
+                        if res is True:
+                            self._release_card_token(tok)
+                        return res
+                    wrapped.append((label, _wrapped_retry))
+                elif label == "Close":
+                    def _wrapped_close(fn=action, tok=token):
+                        self._release_card_token(tok)
+                        return fn()
+                    wrapped.append((label, _wrapped_close))
+                else:
+                    wrapped.append((label, action))
+            if has_recovery:
+                self._active_copy_token = token
+                if recovery_text is not None:
+                    self._pending_recovery[token] = recovery_text
             else:
-                wrapped.append((label, action))
-        if has_recovery:
-            self._active_copy_token = token
-            if recovery_text is not None:
-                self._pending_recovery[token] = recovery_text
+                self._clear_pending_recovery(token)
+                if active == token:
+                    self._active_copy_token = None
+        if getattr(self._card, "__func__", None) is VoiceTool._card:
+            self._card(title, body, seconds=seconds, buttons=wrapped, on_expire=lambda tok=token: self._release_card_token(tok), token=token)
         else:
-            self._clear_pending_recovery(token)
-            if active == token:
-                self._active_copy_token = None
-        self._card(title, body, seconds=seconds, buttons=wrapped)
+            self._card(title, body, seconds=seconds, buttons=wrapped)
         return True
 
     def _show_image_clipboard_card(self, token, text, target, what, replacing=None, dest=None,
                                    kept="It's saved in History, or copy it here.", copy_text=None,
-                                   history_unsaved=False, on_retry_typed=None):
+                                   history_unsaved=False, on_retry_typed=None, title=None, extra_note=None):
         shown_text = text if copy_text is None else copy_text
+        card_title = title or IMAGE_CLIPBOARD_TITLE
+        card_body = f"{IMAGE_CLIPBOARD_BODY} {extra_note}".strip() if extra_note else IMAGE_CLIPBOARD_BODY
+        retry_lock = threading.Lock()
+        retry_state = {"active": False, "cancelled": False}
+
+        def _execute_retry():
+            succeeded = False
+            try:
+                with retry_lock:
+                    if retry_state["cancelled"]:
+                        return False
+                if self._quitting or self._triggers_or_modifiers_held() or clipboard_has_image():
+                    return False
+                retry_token = self._next_card_token()
+                ok_retry, _ = self._deliver_now_result(
+                    text, target, what, replacing=replacing, kept=kept, dest=dest, copy_text=copy_text,
+                    show_card=True, history_unsaved=history_unsaved, card_token=retry_token,
+                    on_retry_typed=on_retry_typed, _from_image_retry=True,
+                )
+                if ok_retry:
+                    succeeded = True
+                    self._release_card_token(token)
+                    if on_retry_typed is not None:
+                        on_retry_typed(retry_token)
+                    return True
+                return False
+            finally:
+                with retry_lock:
+                    if succeeded:
+                        retry_state["cancelled"] = True
+                    retry_state["active"] = False
 
         def _retry():
-            if self._quitting or self._triggers_or_modifiers_held() or clipboard_has_image():
+            with retry_lock:
+                if retry_state["active"] or retry_state["cancelled"]:
+                    return False
+                if self._quitting or self._triggers_or_modifiers_held():
+                    return False
+                retry_state["active"] = True
+            if self.with_ui:
+                def _run_bg():
+                    ok = _execute_retry()
+                    if ok and self.card is not None:
+                        self.ui.put(lambda tok=token: self.card.close_if_token(tok))
+                th = threading.Thread(target=_run_bg, name="chirpy-retry-delivery", daemon=True)
+                self._retry_thread = th
+                th.start()
                 return False
-            ok_retry, _ = self._deliver_now_result(
-                text, target, what, replacing=replacing, kept=kept, dest=dest, copy_text=copy_text,
-                show_card=True, history_unsaved=history_unsaved, card_token=token,
-                on_retry_typed=on_retry_typed, _from_image_retry=True,
-            )
-            if ok_retry:
-                if on_retry_typed is not None:
-                    on_retry_typed()
-                return True
-            return False
+            return _execute_retry()
 
         def _replace_clipboard():
-            return set_clipboard_text(shown_text, allow_replace_image=True)
+            res = set_clipboard_text(shown_text, allow_replace_image=True)
+            if res is not False:
+                with retry_lock:
+                    retry_state["cancelled"] = True
+            return res
+
+        def _close_card():
+            with retry_lock:
+                retry_state["cancelled"] = True
 
         self._show_tracked_card(
             token,
-            IMAGE_CLIPBOARD_TITLE,
-            IMAGE_CLIPBOARD_BODY,
+            card_title,
+            card_body,
             seconds=None,
-            buttons=[("Retry", _retry), ("Replace clipboard", _replace_clipboard), ("Close", lambda: None)],
+            buttons=[("Retry", _retry), ("Replace clipboard", _replace_clipboard), ("Close", _close_card)],
             recovery_text=shown_text,
         )
 
@@ -2500,14 +2608,16 @@ class VoiceTool:
         }
 
         def _on_restore_failed(reason):
-            self._last_restore_failed = reason
-            self._last_restore_failed_token = token
-            delivery_state["restore_failed"] = reason
-            if self._quitting:
+            with self._card_lock:
+                self._last_restore_failed = reason
+                self._last_restore_failed_token = token
+                delivery_state["restore_failed"] = reason
+                done_now = delivery_state["done"]
+                typed_now = delivery_state["typed"]
+                body_now = delivery_state["card_body"] or f"Your {what} couldn't be typed cleanly in place right now."
+            if self._quitting or not done_now:
                 return
-            if not delivery_state["done"]:
-                return
-            if delivery_state["typed"]:
+            if typed_now:
                 if history_unsaved:
                     self._show_tracked_card(
                         token,
@@ -2528,7 +2638,6 @@ class VoiceTool:
                         preserve_other_copy=True,
                     )
             else:
-                body_now = delivery_state["card_body"] or f"Your {what} couldn't be typed cleanly in place right now."
                 self._show_tracked_card(
                     token,
                     "Clipboard wasn't restored",
@@ -2539,83 +2648,92 @@ class VoiceTool:
                     recovery_text=shown_text,
                 )
 
-        self._pasting = True
-        self._last_restore_failed = None
-        self._last_restore_pending = False
-        ok = False
-        try:
-            if getattr(paste, "_supports_on_restore_failed", False):
-                ok = paste(text, should_continue=_can_paste, on_restore_failed=_on_restore_failed)
-            elif getattr(paste, "_supports_should_continue", False):
-                ok = paste(text, should_continue=_can_paste)
-            else:
-                if _can_paste():
-                    paste(text)
-                    ok = True
-        except Exception:
-            log.exception("%s paste failed", what)
+        with self._delivery_lock:
+            self._begin_pasting()
+            with self._card_lock:
+                self._last_restore_failed = None
+                self._last_restore_pending = False
             ok = False
-        finally:
-            self._pasting = False
-        delivery_state["done"] = True
-        if ok is True or ok == "restore_pending":
-            delivery_state["typed"] = True
-            self._last_restore_pending = (ok == "restore_pending")
-            if delivery_state["restore_failed"] and not self._quitting:
-                if history_unsaved:
-                    self._show_tracked_card(
-                        token,
-                        "Clipboard wasn't restored",
-                        "Chirpy typed your words, but couldn't save them to History and Windows couldn't put your earlier clipboard back. You can copy them here.",
-                        seconds=None,
-                        buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
-                        recovery_text=shown_text,
-                    )
+            try:
+                if getattr(paste, "_supports_on_restore_failed", False):
+                    ok = paste(text, should_continue=_can_paste, on_restore_failed=_on_restore_failed)
+                elif getattr(paste, "_supports_should_continue", False):
+                    ok = paste(text, should_continue=_can_paste)
                 else:
-                    self._show_tracked_card(
-                        token,
-                        "Clipboard wasn't restored",
-                        "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
-                        seconds=60,
-                        buttons=[("Close", lambda: None)],
-                        preserve_other_copy=True,
+                    if _can_paste():
+                        paste(text)
+                        ok = True
+            except Exception:
+                log.exception("%s paste failed", what)
+                ok = False
+            finally:
+                self._end_pasting()
+            if ok is True or ok == "restore_pending":
+                with self._card_lock:
+                    delivery_state["typed"] = True
+                    delivery_state["done"] = True
+                    self._last_restore_pending = (ok == "restore_pending")
+                    restore_failed_now = delivery_state["restore_failed"]
+                if restore_failed_now and not self._quitting:
+                    if history_unsaved:
+                        self._show_tracked_card(
+                            token,
+                            "Clipboard wasn't restored",
+                            "Chirpy typed your words, but couldn't save them to History and Windows couldn't put your earlier clipboard back. You can copy them here.",
+                            seconds=None,
+                            buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                            recovery_text=shown_text,
+                        )
+                    else:
+                        self._show_tracked_card(
+                            token,
+                            "Clipboard wasn't restored",
+                            "Chirpy typed your words, but Windows couldn't put your earlier clipboard back.",
+                            seconds=60,
+                            buttons=[("Close", lambda: None)],
+                            preserve_other_copy=True,
+                        )
+                return True, None
+            if ok == "clipboard_image":
+                with self._card_lock:
+                    delivery_state["done"] = True
+                log.warning("%s paused: clipboard has an image", what)
+                if not self._quitting and show_card and not _from_image_retry:
+                    self._show_image_clipboard_card(
+                        token, text, target, what, replacing=replacing, dest=dest, kept=kept,
+                        copy_text=copy_text, history_unsaved=history_unsaved, on_retry_typed=on_retry_typed,
                     )
-            return True, None
-        if ok == "clipboard_image":
-            log.warning("%s paused: clipboard has an image", what)
-            if not self._quitting and show_card and not _from_image_retry:
-                self._show_image_clipboard_card(
-                    token, text, target, what, replacing=replacing, dest=dest, kept=kept,
-                    copy_text=copy_text, history_unsaved=history_unsaved, on_retry_typed=on_retry_typed,
+                return False, (IMAGE_CLIPBOARD_TITLE, IMAGE_CLIPBOARD_BODY)
+            if ok == "paste_partial":
+                title = "Cleaned text ready"
+                body = "Typing stopped partway because the active box changed or couldn't be verified. Check the text box before copying."
+            elif ok == "paste_unconfirmed":
+                title, body = "Cleaned text ready", "Check the text box before copying. Windows did not confirm the paste."
+            elif abort_problem[0] is not None:
+                p = abort_problem[0]
+                title, body = p[0], p[1].rstrip()
+            else:
+                title, body = "Cleaned text ready", f"Your {what} couldn't be typed cleanly in place right now."
+            with self._card_lock:
+                delivery_state["card_title"] = title
+                delivery_state["card_body"] = body
+                delivery_state["done"] = True
+                restore_failed_now = delivery_state["restore_failed"]
+            full_body = f"{body} {kept}".strip() if not body.endswith(" ") else f"{body}{kept}"
+            if restore_failed_now:
+                title = "Clipboard wasn't restored"
+                full_body = f"{body} Windows couldn't put your earlier clipboard back. {kept}".strip()
+            if not self._quitting and show_card:
+                delivery_state["recovery_shown"] = True
+                self._show_tracked_card(
+                    token,
+                    title,
+                    full_body,
+                    seconds=recovery_seconds,
+                    buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
+                    recovery_text=shown_text,
                 )
-            return False, (IMAGE_CLIPBOARD_TITLE, IMAGE_CLIPBOARD_BODY)
-        if ok == "paste_partial":
-            title = "Cleaned text ready"
-            body = "Typing stopped partway because the active box changed or couldn't be verified. Check the text box before copying."
-        elif ok == "paste_unconfirmed":
-            title, body = "Cleaned text ready", "Check the text box before copying. Windows did not confirm the paste."
-        elif abort_problem[0] is not None:
-            p = abort_problem[0]
-            title, body = p[0], p[1].rstrip()
-        else:
-            title, body = "Cleaned text ready", f"Your {what} couldn't be typed cleanly in place right now."
-        delivery_state["card_title"] = title
-        delivery_state["card_body"] = body
-        full_body = f"{body} {kept}".strip() if not body.endswith(" ") else f"{body}{kept}"
-        if delivery_state["restore_failed"]:
-            title = "Clipboard wasn't restored"
-            full_body = f"{body} Windows couldn't put your earlier clipboard back. {kept}".strip()
-        if not self._quitting and show_card:
-            delivery_state["recovery_shown"] = True
-            self._show_tracked_card(
-                token,
-                title,
-                full_body,
-                seconds=recovery_seconds,
-                buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
-                recovery_text=shown_text,
-            )
-        return False, (title, body)
+            return False, (title, body)
 
     @staticmethod
     def _target(t, context=None):
@@ -2671,7 +2789,9 @@ class VoiceTool:
 
         def _after_typed(tok=delivery_token):
             self._last_insert = {"hwnd": target, "text": typing, "at": time.monotonic()}
-            if history_unsaved and not self._quitting and getattr(self, "_last_restore_failed_token", None) != delivery_token:
+            with self._card_lock:
+                restore_failed_for_tok = getattr(self, "_last_restore_failed_token", None) == tok
+            if history_unsaved and not self._quitting and not restore_failed_for_tok:
                 self._show_tracked_card(
                     tok,
                     "Couldn't save to History",
@@ -2684,7 +2804,7 @@ class VoiceTool:
         typed = bool(text) and self._deliver(
             t, typing, target, "dictation", dest=dest, kept=kept, copy_text=text,
             history_unsaved=history_unsaved, card_token=delivery_token,
-            on_retry_typed=lambda: _after_typed(self._next_card_token()),
+            on_retry_typed=_after_typed,
         )
         if typed:
             _after_typed()

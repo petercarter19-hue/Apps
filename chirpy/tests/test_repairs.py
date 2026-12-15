@@ -4869,3 +4869,339 @@ def test_rc9_5_image_card_protected_from_late_restore_fail_png_format_and_teach(
     assert cb_teach.data.get(13) == "Kubernetes"
 
 
+# ==============================================================================
+# Neon strong-review fix round (B1, B2, B3, N1, N2 on 0ccadc6a)
+# ==============================================================================
+
+@pytest.mark.parametrize(
+    "locked_image_clip",
+    [
+        {2: 987654},          # CF_BITMAP
+        {8: b"fake-dib"},     # CF_DIB
+        {17: b"fake-dibv5"},  # CF_DIBV5
+        {6: b"fake-tiff"},    # CF_TIFF
+    ],
+)
+def test_rc10_b1_locked_clipboard_with_image_pauses_instead_of_unicode_fallback(monkeypatch, locked_image_clip):
+    # Clipboard is momentarily held open by Snipping Tool / cbdhsvc -> OpenClipboard fails past retry window,
+    # while lock-free IsClipboardFormatAvailable() still reports an image format!
+    cb = FakeClipboard(dict(locked_image_clip))
+    cb.open_errors = [OSError("clipboard locked")] * 60
+    wire_fake_clipboard(monkeypatch, cb)
+    si = wire_fake_send_input(monkeypatch)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+
+    # 1. Lock-free clipboard_has_image() MUST return True when OpenClipboard fails on an image clipboard!
+    assert vt.clipboard_has_image() is True
+
+    # 2. paste() MUST return "clipboard_image" and emit ZERO SendInput calls!
+    cb.open_errors = [OSError("clipboard locked")] * 60
+    assert vt.paste("Locked screenshot words", should_continue=lambda: True) == "clipboard_image"
+    assert si.calls == []
+    assert cb.empty_calls == 0
+    assert cb.data == locked_image_clip
+
+    # 3. Full VoiceTool delivery pauses cleanly and shows the approved image card; Retry while still locked stays open!
+    cb.open_errors = [OSError("clipboard locked")] * 60
+    tool = make_tool(monkeypatch)
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win())
+    ok, _ = tool._deliver_now_result("Locked screenshot words", 10, "dictation", dest=verified_win())
+    assert ok is False
+    assert si.calls == []
+    assert tool.cards[-1][1] == IMAGE_CARD_MSG
+    assert [lbl for lbl, _ in tool.cards[-1][2]] == ["Retry", "Replace clipboard", "Close"]
+
+    cb.open_errors = [OSError("clipboard locked")] * 60
+    assert button_map(tool.cards[-1])["Retry"]() is False
+    assert si.calls == []
+
+
+def test_rc10_b2_retry_with_unsaved_history_preserves_sync_and_async_restore_failure_cards(monkeypatch, isolated_env):
+    # Case 1: Synchronous restore failure on Retry with history_unsaved=True MUST retain _pending_recovery & _active_copy_token!
+    cb_sync = FakeClipboard({2: 999111})
+    wire_fake_clipboard(monkeypatch, cb_sync)
+    monkeypatch.setattr(light_files, "append_history", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", ())
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+
+    class LockRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_sync.open_errors = [OSError("locked")] * 80
+
+    monkeypatch.setattr(vt.keyboard, "Controller", LockRestoreKb)
+    tool_sync = make_tool(monkeypatch)
+    monkeypatch.setattr(tool_sync, "_front_window", lambda: verified_win())
+
+    tool_sync._handle("trigger", tool_sync.triggers[ALT], True, 1.0)
+    tool_sync._handle("trigger", tool_sync.triggers[ALT], False, 2.0)
+    run_jobs(tool_sync)
+    assert tool_sync.cards[-1][1] == IMAGE_CARD_MSG
+    btns_sync = button_map(tool_sync.cards[-1])
+
+    # Clear screenshot -> Retry types words, sync restore fails immediately -> MUST keep Copy card tracked!
+    cb_sync.data = {13: "Prior text"}
+    cb_sync.seq += 1
+    assert btns_sync["Retry"]() is True
+    assert tool_sync.cards[-1][0] == "Clipboard wasn't restored"
+    assert "history" in tool_sync.cards[-1][1].lower()
+    assert "Copy" in button_map(tool_sync.cards[-1])
+    assert tool_sync._active_copy_token is not None, "Sync restore failure Copy card lost _active_copy_token!"
+    assert "Fictional dictation." in tool_sync._pending_recovery.values(), "Sync restore failure lost _pending_recovery!"
+
+    # Case 2: Async restore failure on Retry with history_unsaved=True MUST upgrade 'Couldn't save to History' card!
+    vt.clear_pending_restore_state()
+    cb_async = FakeClipboard({2: 888222})
+    wire_fake_clipboard(monkeypatch, cb_async)
+    monkeypatch.setattr(vt, "RESTORE_RETRY_DELAYS", (0.01,))
+    allow_async_retry = threading.Event()
+    monkeypatch.setattr(
+        vt.time,
+        "sleep",
+        lambda s: allow_async_retry.wait(timeout=2.0) if s == 0.01 else None,
+    )
+
+    class AsyncLockRestoreKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            cb_async.open_errors = [OSError("locked")] * 80
+
+    monkeypatch.setattr(vt.keyboard, "Controller", AsyncLockRestoreKb)
+    tool_async = make_tool(monkeypatch)
+    monkeypatch.setattr(tool_async, "_front_window", lambda: verified_win())
+
+    tool_async._handle("trigger", tool_async.triggers[ALT], True, 3.0)
+    tool_async._handle("trigger", tool_async.triggers[ALT], False, 4.0)
+    run_jobs(tool_async)
+    assert tool_async.cards[-1][1] == IMAGE_CARD_MSG
+    btns_async = button_map(tool_async.cards[-1])
+
+    cb_async.data = {13: "Prior async text"}
+    cb_async.seq += 1
+    assert btns_async["Retry"]() is True
+    assert tool_async.cards[-1][0] == "Couldn't save to History"
+    allow_async_retry.set()
+    assert vt.wait_pending_restores(timeout=1.0) is False
+    assert tool_async.cards[-1][0] == "Clipboard wasn't restored", (
+        f"Async restore failure on Retry was silently suppressed! Last card: {tool_async.cards[-1][0]!r}"
+    )
+    assert "history" in tool_async.cards[-1][1].lower()
+    assert "Copy" in button_map(tool_async.cards[-1])
+    assert tool_async._active_copy_token is not None
+    assert "Fictional dictation." in tool_async._pending_recovery.values()
+
+
+def test_rc10_b3_retry_runs_off_ui_thread_guards_reentrancy_and_serializes_pasting(monkeypatch):
+    import win32gui
+
+    # Wire fake Tk ResultCard so VoiceTool runs with_ui=True just like production!
+    destroyed = []
+
+    class FakeUiWidget:
+        def __init__(self, parent=None, **kw):
+            self.parent, self.kw, self.children = parent, kw, []
+            if parent is not None:
+                parent.children.append(self)
+
+        def pack(self, **kw): return self
+        def configure(self, **kw): pass
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def update_idletasks(self): pass
+        def update(self): pass
+        def geometry(self, g): pass
+        def winfo_reqwidth(self): return 320
+        def winfo_reqheight(self): return 120
+        def winfo_id(self): return 42
+        def after(self, ms, fn): pass
+        def destroy(self): destroyed.append(self)
+
+    monkeypatch.setattr(vt, "tk", SimpleNamespace(Toplevel=FakeUiWidget, Frame=FakeUiWidget, Label=FakeUiWidget, Button=FakeUiWidget))
+    monkeypatch.setattr(vt.screen_layout, "work_area_and_dpi", lambda: ((0, 0, 1920, 1040), 96))
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "GetParent", lambda h: 0)
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda h, i: 0)
+    monkeypatch.setattr(win32gui, "SetWindowLong", lambda h, i, v: 0)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+
+    cb = FakeClipboard({2: 123456})
+    wire_fake_clipboard(monkeypatch, cb)
+
+    tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "Async retry words.", with_ui=True)
+    tool.light = FakeLight()
+    tool.light.root = SimpleNamespace(destroy=lambda: None)
+    tool.card = vt.ResultCard(FakeUiWidget())
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win())
+
+    # Show the image-on-clipboard card via real with_ui=True path:
+    ok, _ = tool._deliver_now_result("Async retry words.", 10, "dictation", dest=verified_win())
+    assert ok is False
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert tool.card.win is not None
+
+    # Clear the image and block inside paste() to test:
+    # (a) Retry returns immediately on UI thread and executes paste() on a worker thread,
+    # (b) Rapid second Retry click while first is in-flight is ignored (no duplicate paste),
+    # (c) Concurrent _deliver_now_result from another thread is serialized & keeps _pasting True until BOTH finish!
+    cb.data = {13: "Clean text"}
+    cb.seq += 1
+
+    entered = threading.Event()
+    release = threading.Event()
+    paste_threads = []
+    pasting_flags = []
+    overlap_detected = []
+    in_paste = {"active": False}
+
+    def slow_paste(text, should_continue=None, on_restore_failed=None):
+        if in_paste["active"]:
+            overlap_detected.append(text)
+        in_paste["active"] = True
+        try:
+            paste_threads.append((text, threading.get_ident()))
+            pasting_flags.append(tool._pasting)
+            if text == "Async retry words.":
+                entered.set()
+                release.wait(timeout=2.0)
+            return True
+        finally:
+            in_paste["active"] = False
+
+    slow_paste._supports_should_continue = True
+    slow_paste._supports_on_restore_failed = True
+    monkeypatch.setattr(vt, "paste", slow_paste)
+
+    retry_btn = next(
+        b for f in tool.card.win.children for row in f.children for b in row.children if b.kw.get("text") == "Retry"
+    )
+    ui_tid = threading.get_ident()
+    t0 = time.monotonic()
+    retry_btn.kw["command"]()
+    # Second rapid click while first Retry is running MUST be ignored by re-entrancy guard:
+    retry_btn.kw["command"]()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.3, f"Retry blocked the Tkinter UI thread for {elapsed:.2f}s!"
+    assert entered.wait(timeout=1.0), "Retry did not execute paste() in background thread"
+    assert tool._pasting is True
+
+    # Launch a concurrent delivery from another thread while Retry is pasting:
+    other_done = threading.Event()
+    def other_delivery():
+        tool._deliver_now_result("Concurrent dictation", 10, "dictation", dest=verified_win())
+        other_done.set()
+
+    other_th = threading.Thread(target=other_delivery, daemon=True)
+    other_th.start()
+    time.sleep(0.03)
+    assert tool._pasting is True
+    release.set()
+    other_done.wait(timeout=2.0)
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+
+    # Drain UI queue so Retry's close_if_token runs on UI thread:
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+
+    assert overlap_detected == [], f"Concurrent paste overlapped: {overlap_detected}"
+    assert [t for t, _ in paste_threads].count("Async retry words.") == 1, "Double-click Retry duplicated paste!"
+    retry_tid = next(tid for txt, tid in paste_threads if txt == "Async retry words.")
+    assert retry_tid != ui_tid, "Retry ran paste() synchronously on the Tkinter UI thread!"
+    assert all(pasting_flags)
+    assert tool._pasting is False
+    assert tool.card.win is None, "Old image card should close cleanly on UI thread after Retry succeeds"
+    assert tool._pending_recovery == {}
+    assert tool._active_copy_token is None
+
+
+def test_rc10_n1_n2_timed_card_expiry_clears_tracking_and_teach_preserves_save_failure(monkeypatch, isolated_env):
+    import win32gui
+
+    # N1: 60s timed Copy card expiry clears _pending_recovery[token] and _active_copy_token!
+    after_callbacks = []
+
+    class FakeExpireWidget:
+        def __init__(self, parent=None, **kw):
+            self.parent, self.kw, self.children = parent, kw, []
+            if parent is not None:
+                parent.children.append(self)
+
+        def pack(self, **kw): return self
+        def configure(self, **kw): pass
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def update_idletasks(self): pass
+        def update(self): pass
+        def geometry(self, g): pass
+        def winfo_reqwidth(self): return 320
+        def winfo_reqheight(self): return 120
+        def winfo_id(self): return 42
+        def after(self, ms, fn): after_callbacks.append((ms, fn))
+        def destroy(self): pass
+
+    monkeypatch.setattr(vt, "tk", SimpleNamespace(Toplevel=FakeExpireWidget, Frame=FakeExpireWidget, Label=FakeExpireWidget, Button=FakeExpireWidget))
+    monkeypatch.setattr(vt.screen_layout, "work_area_and_dpi", lambda: ((0, 0, 1920, 1040), 96))
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "GetParent", lambda h: 0)
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda h, i: 0)
+    monkeypatch.setattr(win32gui, "SetWindowLong", lambda h, i, v: 0)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+
+    tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "Timed words.", with_ui=True)
+    tool.light = FakeLight()
+    tool.light.root = SimpleNamespace(destroy=lambda: None)
+    tool.card = vt.ResultCard(FakeExpireWidget())
+    tok = tool._next_card_token()
+    tool._show_tracked_card(
+        tok, "Not typed: you switched windows", "Body", seconds=60,
+        buttons=[("Copy", lambda: True), ("Close", lambda: None)], recovery_text="Timed words.",
+    )
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert tool._active_copy_token == tok
+    assert tok in tool._pending_recovery
+    assert len(after_callbacks) == 1 and after_callbacks[0][0] == 60000
+    # Simulate 60s timer firing:
+    after_callbacks[0][1]()
+    assert tool.card.win is None
+    assert tool._active_copy_token is None, "Expired timed card left stale _active_copy_token!"
+    assert tool._pending_recovery == {}, "Expired timed card retained text in _pending_recovery!"
+
+    # N2: _remember() preserves "Couldn't save" warning alongside image card when add_saved fails!
+    tool_n2 = make_tool(monkeypatch)
+    cb_n2 = FakeClipboard({2: 654321})
+    wire_fake_clipboard(monkeypatch, cb_n2)
+    monkeypatch.setattr(vt, "bring_to_front", lambda hwnd, tries=10: True)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    monkeypatch.setattr(corrections, "add_saved", lambda *a, **k: {"saved": False, "failed": True, "error": "disk full", "kept": None})
+    ctx_n2 = dict(
+        verified_win(selection_state=("selected", "0:9:orig")),
+        selection="kubernets",
+        selection_id=commands.selection_identity("kubernets"),
+        selection_probe_id=commands.selection_identity("kubernets"),
+    )
+    monkeypatch.setattr(tool_n2, "_front_window", lambda: dict(ctx_n2))
+    monkeypatch.setattr(tool_n2, "_recopy_selection", lambda target_pid=0, expected_probe=None, status=None: "kubernets")
+    tool_n2._learn_typed("kubernets", "Kubernetes", 10, "kubernets", context=ctx_n2)
+
+    assert tool_n2.cards
+    title, body, buttons = tool_n2.cards[-1]
+    assert title == "Couldn't save"
+    assert IMAGE_CARD_MSG in body
+    assert light_files.NOT_SAVED in body
+    assert [lbl for lbl, _ in buttons] == ["Retry", "Replace clipboard", "Close"]
+    assert tool_n2.card_seconds[-1] is None
+
+
+
