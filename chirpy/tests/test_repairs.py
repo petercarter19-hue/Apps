@@ -5398,5 +5398,327 @@ def test_rc11_chrome_zero_gap_post_end_sentinel_and_fail_closed():
     assert snap_before["selection_state"] == ("unreadable", None)
 
 
+def test_rc12_1_successive_recoveries_and_interleaved_notice_keep_all_takes_in_memory(monkeypatch, isolated_env):
+    import win32gui
+
+    cb = FakeClipboard({2: 987654})
+    wire_fake_clipboard(monkeypatch, cb)
+    si = wire_fake_send_input(monkeypatch)
+    tapped = []
+
+    class RecordingKb:
+        def pressed(self, k):
+            class _Ctx:
+                def __enter__(s): return s
+                def __exit__(s, *e): return False
+            return _Ctx()
+
+        def tap(self, k):
+            tapped.append(k)
+
+    monkeypatch.setattr(vt.keyboard, "Controller", RecordingKb)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+
+    # 1. History OFF: two distinct takes against different destinations + interleaved notice
+    vt.CONFIG["keep_history"] = False
+    tool = make_tool(monkeypatch)
+    dest1 = verified_win(hwnd=10, title="Doc A - Notepad", selection_state=("none", "caret:0:0:a:a"))
+    dest2 = verified_win(hwnd=20, title="Doc B - Chrome", selection_state=("none", "caret:0:0:b:b"))
+    front = {"win": dest1}
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(front["win"]))
+
+    ok1, _ = tool._deliver_now_result("first", 10, "dictation", dest=dest1)
+    assert ok1 is False
+    assert set(tool._pending_recovery.values()) == {"first"}
+
+    # Interleave untracked notice (microphone warning): must NOT clear first take from memory!
+    tool._card("No microphone", vt.MIC_TEXT, seconds=30)
+    assert set(tool._pending_recovery.values()) == {"first"}
+
+    # Second recovery arrives while first is unresolved:
+    front["win"] = dest2
+    ok2, _ = tool._deliver_now_result("second", 20, "dictation", dest=dest2)
+    assert ok2 is False
+    assert set(tool._pending_recovery.values()) == {"first", "second"}, (
+        f"Second recovery discarded first take: {tool._pending_recovery!r}"
+    )
+    assert cb.data == {2: 987654}
+    assert tapped == [] and si.calls == []
+    assert not (isolated_env / "history.jsonl").exists()
+
+    # Take 2's controls are visible on top and tied to dest2; closing or resolving Take 2 restores Take 1 on top!
+    btns2 = button_map(tool.cards[-1])
+    closed2 = []
+    # Clear image while front is still dest1 -> Take 2 Retry MUST refuse wrong destination (stays tied to dest2)!
+    cb.data = {13: "After screenshot"}
+    cb.seq += 1
+    front["win"] = dest1
+    assert vt._run_card_action(lambda: closed2.append("c2"), btns2["Retry"]) is False
+    assert tapped == []
+    # Wait: if destination changed on Retry, Take 2 showed Copy card; either way resolving/closing Take 2 restores Take 1!
+    btns2_after = button_map(tool.cards[-1])
+    assert vt._run_card_action(lambda: closed2.append("c2_close"), btns2_after["Close"]) is not False
+    assert set(tool._pending_recovery.values()) == {"first"}, (
+        f"Resolving second recovery lost first take: {tool._pending_recovery!r}"
+    )
+    # First take MUST now be accessible again via tool.cards[-1] with its own controls bound to dest1:
+    btns1 = button_map(tool.cards[-1])
+    cb.data = {2: 555666}
+    cb.seq += 1
+    front["win"] = dest1
+    closed1 = []
+    assert vt._run_card_action(lambda: closed1.append("c1_ok"), btns1["Replace clipboard"]) is True
+    assert cb.data.get(13) == "first"
+    assert tool._pending_recovery == {}
+    assert not (isolated_env / "history.jsonl").exists()
+
+    # 2. Forced History failure + UI ResultCard interleaved notice + normal quit cleanup
+    del vt.CONFIG["keep_history"]
+    monkeypatch.setattr(vt.light_files, "append_history", lambda *a, **kw: (_ for _ in ()).throw(PermissionError("locked")))
+
+    class FakeUiWidget:
+        def __init__(self, parent=None, **kw):
+            self.parent, self.kw, self.children = parent, kw, []
+            if parent is not None:
+                parent.children.append(self)
+        def pack(self, **kw): return self
+        def configure(self, **kw): pass
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def update_idletasks(self): pass
+        def update(self): pass
+        def geometry(self, g): pass
+        def winfo_reqwidth(self): return 320
+        def winfo_reqheight(self): return 120
+        def winfo_id(self): return 42
+        def after(self, ms, fn): self._after_cb = fn
+        def destroy(self): pass
+
+    monkeypatch.setattr(vt, "tk", SimpleNamespace(Toplevel=FakeUiWidget, Frame=FakeUiWidget, Label=FakeUiWidget, Button=FakeUiWidget))
+    monkeypatch.setattr(vt.screen_layout, "work_area_and_dpi", lambda: ((0, 0, 1920, 1040), 96))
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "GetParent", lambda h: 0)
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda h, i: 0)
+    monkeypatch.setattr(win32gui, "SetWindowLong", lambda h, i, v: 0)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+
+    cb_ui = FakeClipboard({2: 888999})
+    wire_fake_clipboard(monkeypatch, cb_ui)
+    tool_ui = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "Third take", with_ui=True)
+    tool_ui.light = FakeLight()
+    tool_ui.light.root = SimpleNamespace(destroy=lambda: None)
+    tool_ui.light.window = SimpleNamespace(destroy=lambda: None)
+    tool_ui.card = vt.ResultCard(FakeUiWidget())
+    monkeypatch.setattr(tool_ui, "_front_window", lambda: dict(dest1))
+
+    # Deliver with image on clipboard + forced History failure
+    ok_a, _ = tool_ui._deliver_now_result("Unsaved third", 10, "dictation", dest=dest1, history_unsaved=True)
+    assert ok_a is False
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    tok_third = tool_ui.card._token
+    assert tok_third is not None and set(tool_ui._pending_recovery.values()) == {"Unsaved third"}
+
+    # Interleave untracked notice ("No microphone"): closes visually, then closing notice restores Take 3 card!
+    tool_ui._card("No microphone", vt.MIC_TEXT, seconds=30)
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    close_notice = next(
+        b for f in tool_ui.card.win.children for row in f.children for b in row.children if b.kw.get("text") == "Close"
+    )
+    close_notice.kw["command"]()
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    assert tool_ui.card.win is not None and tool_ui.card._token == tok_third
+    assert set(tool_ui._pending_recovery.values()) == {"Unsaved third"}
+
+    # Also test Second take arrives via UI, then normal _quit() clears ALL pending words:
+    tool_ui._deliver_now_result("Unsaved fourth", 20, "dictation", dest=dest2, history_unsaved=True)
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    assert set(tool_ui._pending_recovery.values()) == {"Unsaved third", "Unsaved fourth"}
+    tool_ui._quit()
+    assert tool_ui._pending_recovery == {}
+    assert cb_ui.data == {2: 888999}
+
+
+def test_rc12_2_close_and_replace_cancel_stalled_retry_through_pre_input_guard(monkeypatch, isolated_env):
+    import win32gui
+
+    class FakeUiWidget:
+        def __init__(self, parent=None, **kw):
+            self.parent, self.kw, self.children = parent, kw, []
+            if parent is not None:
+                parent.children.append(self)
+        def pack(self, **kw): return self
+        def configure(self, **kw): pass
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def update_idletasks(self): pass
+        def update(self): pass
+        def geometry(self, g): pass
+        def winfo_reqwidth(self): return 320
+        def winfo_reqheight(self): return 120
+        def winfo_id(self): return 42
+        def after(self, ms, fn): pass
+        def destroy(self): pass
+
+    monkeypatch.setattr(vt, "tk", SimpleNamespace(Toplevel=FakeUiWidget, Frame=FakeUiWidget, Label=FakeUiWidget, Button=FakeUiWidget))
+    monkeypatch.setattr(vt.screen_layout, "work_area_and_dpi", lambda: ((0, 0, 1920, 1040), 96))
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "GetParent", lambda h: 0)
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda h, i: 0)
+    monkeypatch.setattr(win32gui, "SetWindowLong", lambda h, i, v: 0)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+
+    def _find_btn(card_win, label):
+        return next(b for f in card_win.children for row in f.children for b in row.children if b.kw.get("text") == label)
+
+    # Case A: Close invoked while Retry is stalled in clipboard_has_image(), with fake paste recording ONLY if should_continue() allows it!
+    probe_entered = threading.Event()
+    probe_release = threading.Event()
+    has_img = {"val": True}
+    pasted = []
+
+    def gated_clip_has_img():
+        probe_entered.set()
+        if not probe_release.is_set() and gated_clip_has_img.wait_once:
+            gated_clip_has_img.wait_once = False
+            probe_release.wait(timeout=2.0)
+        return has_img["val"]
+    gated_clip_has_img.wait_once = False
+
+    def checked_paste(text, should_continue=None, on_restore_failed=None):
+        if gated_clip_has_img():
+            return "clipboard_image"
+        if should_continue is not None and not should_continue():
+            return False
+        pasted.append(text)
+        return True
+    checked_paste._supports_should_continue = True
+    checked_paste._supports_on_restore_failed = True
+
+    cb = FakeClipboard({2: 123})
+    wire_fake_clipboard(monkeypatch, cb)
+    monkeypatch.setattr(vt, "clipboard_has_image", gated_clip_has_img)
+    monkeypatch.setattr(vt, "paste", checked_paste)
+
+    vt.CONFIG["keep_history"] = False
+    tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "third", with_ui=True)
+    tool.light = FakeLight()
+    tool.light.root = SimpleNamespace(destroy=lambda: None)
+    tool.card = vt.ResultCard(FakeUiWidget())
+    monkeypatch.setattr(tool, "_front_window", lambda: verified_win())
+
+    tool._deliver_now_result("third", 10, "dictation", dest=verified_win())
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert tool.card.win is not None
+
+    gated_clip_has_img.wait_once = True
+    probe_entered.clear()
+    probe_release.clear()
+    has_img["val"] = False
+    _find_btn(tool.card.win, "Retry").kw["command"]()
+    assert probe_entered.wait(timeout=1.0)
+    # Invoke Close while Retry probe is stalled:
+    _find_btn(tool.card.win, "Close").kw["command"]()
+    assert tool._pending_recovery == {}
+    assert tool.card.win is None
+    probe_release.set()
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert pasted == [], f"Stalled Retry pasted after Close: {pasted!r}"
+    assert tool.card.win is None, "Cancelled Retry recreated card after Close!"
+    assert tool._pending_recovery == {}
+
+    # Case B: Replace clipboard invoked while Retry is stalled in clipboard_has_image() -> cancels Retry, keeps replaced text!
+    pasted.clear()
+    cb.data = {2: 456}
+    cb.seq += 1
+    has_img["val"] = True
+    tool._deliver_now_result("fourth", 10, "dictation", dest=verified_win())
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    gated_clip_has_img.wait_once = True
+    probe_entered.clear()
+    probe_release.clear()
+    _find_btn(tool.card.win, "Retry").kw["command"]()
+    assert probe_entered.wait(timeout=1.0)
+    has_img["val"] = False
+    _find_btn(tool.card.win, "Replace clipboard").kw["command"]()
+    assert cb.data.get(13) == "fourth"
+    assert tool.card.win is None
+    probe_release.set()
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert pasted == [], f"Stalled Retry pasted after Replace clipboard: {pasted!r}"
+    assert tool.card.win is None and tool._pending_recovery == {}
+
+    # Case C: Close during post-probe wait / pre-input should_continue inside paste() blocks delivery and card recreation!
+    pasted.clear()
+    pre_input_entered = threading.Event()
+    pre_input_release = threading.Event()
+
+    def pre_input_paste(text, should_continue=None, on_restore_failed=None):
+        if has_img["val"]:
+            return "clipboard_image"
+        pre_input_entered.set()
+        pre_input_release.wait(timeout=2.0)
+        if should_continue is not None and not should_continue():
+            return False
+        pasted.append(text)
+        return True
+    pre_input_paste._supports_should_continue = True
+    pre_input_paste._supports_on_restore_failed = True
+    monkeypatch.setattr(vt, "paste", pre_input_paste)
+
+    cb.data = {2: 789}
+    cb.seq += 1
+    has_img["val"] = True
+    tool._deliver_now_result("fifth", 10, "dictation", dest=verified_win())
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    has_img["val"] = False
+    _find_btn(tool.card.win, "Retry").kw["command"]()
+    assert pre_input_entered.wait(timeout=1.0)
+    _find_btn(tool.card.win, "Close").kw["command"]()
+    pre_input_release.set()
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert pasted == [], f"Cancelled Retry bypassed pre-input should_continue guard: {pasted!r}"
+    assert tool.card.win is None and tool._pending_recovery == {}
+
+    # Case D: Failed Replace (clipboard locked) keeps card open and leaves image intact, then Retry succeeds cleanly!
+    pasted.clear()
+    cb.data = {2: 999}
+    cb.seq += 1
+    has_img["val"] = True
+    tool._deliver_now_result("sixth", 10, "dictation", dest=verified_win())
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    cb.open_errors = [OSError("clipboard locked")] * 25
+    _find_btn(tool.card.win, "Replace clipboard").kw["command"]()
+    assert cb.data == {2: 999}
+    assert tool.card.win is not None and set(tool._pending_recovery.values()) == {"sixth"}
+    cb.open_errors.clear()
+    cb.data = {13: "Clean again"}
+    cb.seq += 1
+    has_img["val"] = False
+    _find_btn(tool.card.win, "Retry").kw["command"]()
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert pasted == ["sixth"]
+    assert tool.card.win is None and tool._pending_recovery == {}
+
+
 
 

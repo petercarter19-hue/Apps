@@ -1,7 +1,7 @@
 """Builds the Chirpy package: a folder with Setup.cmd that installs without internet or administrator rights.
 
     python tools/build_package.py --runtime <runtime folder> --model <model folder> --out <output folder>
-                                  [--build <8-hex-sha>] [--version 1.1.1]
+                                  [--build <8-hex-sha>] [--version 1.1.2]
 
 <runtime folder>  a Python 3.13 for Windows (python.exe, pythonw.exe, Lib, tcl) with the pinned packages in
                   installer/requirements-friend.txt already installed. tools/make_runtime.ps1 makes one.
@@ -186,7 +186,7 @@ if __name__ == "__main__":
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--build", default="00000000")
-    ap.add_argument("--version", default="1.1.1")
+    ap.add_argument("--version", default="1.1.2")
     a = ap.parse_args()
     if not re.fullmatch(r"[0-9a-f]{8}", a.build) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", a.version):
         sys.exit("--build must be 8 hex digits and --version like 1.1.0")

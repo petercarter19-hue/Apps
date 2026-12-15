@@ -8,17 +8,15 @@ Free, no account, English only. Your voice is turned into text on your own PC. T
 
 ## Download
 
-Download **Chirpy-Setup.exe** from the [Chirpy 1.1.1 release](https://github.com/petercarter19-hue/Apps/releases/tag/chirpy-v1.1.1) (about 500 MB, because the speech model comes with it, so Chirpy doesn't need to download anything while it sets up).
+Download **Chirpy-Setup.exe** from the [Chirpy 1.1.2 release](https://github.com/petercarter19-hue/Apps/releases/tag/chirpy-v1.1.2) (about 500 MB, because the speech model comes with it, so Chirpy doesn't need to download anything while it sets up).
 
-To verify the download, run this command in PowerShell and compare the result with the [checksum for Chirpy 1.1.1](https://github.com/petercarter19-hue/Apps/releases/download/chirpy-v1.1.1/Chirpy-Setup.exe.sha256).
+To verify the download, run this command in PowerShell and compare the result with the [checksum for Chirpy 1.1.2](https://github.com/petercarter19-hue/Apps/releases/download/chirpy-v1.1.2/Chirpy-Setup.exe.sha256).
 
 ```powershell
 Get-FileHash .\Chirpy-Setup.exe -Algorithm SHA256
 ```
 
-The [older checksum in this folder](Chirpy-Setup.exe.sha256) applies only to Chirpy 1.1.0.
-
-## What's new in 1.1.1
+## What's new in 1.1.2
 
 - Chirpy checks the text box and selection again before typing. If typing stops partway, check the box before copying your text.
 - If your clipboard has an image, Chirpy pauses automatic typing, keeps your image intact, and lets you retry or replace the clipboard with your words.
@@ -101,7 +99,7 @@ Everything below is for Windows 11 (64-bit) and PowerShell. Nothing here install
 .\build\runtime\python.exe -s .\tools\run_tests.py
 ```
 
-**Is this the code in the installer?** The files in [app/](app) match `Chirpy-Setup.exe` 1.1.1 source. Every file here except `FILES.sha256` is byte-for-byte the file the installer puts on your PC; [app/FILES.sha256](app/FILES.sha256) lists their SHA-256, so you can check an installed copy. (`config.json` is Chirpy's starting settings; Chirpy changes the installed copy as you use it.)
+**Is this the code in the installer?** The files in [app/](app) match `Chirpy-Setup.exe` 1.1.2 source. Every file here except `FILES.sha256` is byte-for-byte the file the installer puts on your PC; [app/FILES.sha256](app/FILES.sha256) lists their SHA-256, so you can check an installed copy. (`config.json` is Chirpy's starting settings; Chirpy changes the installed copy as you use it.)
 
 ### What is in this folder
 

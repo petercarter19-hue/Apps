@@ -14,13 +14,13 @@
   #error Pass /DPackageDir=<the built package folder, the one that holds Setup.cmd>; tools/build_chirpy_setup.ps1 does.
 #endif
 #ifndef ChirpyVersion
-  #define ChirpyVersion "1.1.1"
+  #define ChirpyVersion "1.1.2"
 #endif
 #ifndef ChirpyBuild
   #define ChirpyBuild "unknown"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.1.1.0"
+  #define NumericVersion "1.1.2.0"
 #endif
 #ifndef ImagesDir
   #error Pass /DImagesDir=<folder with the wizard pictures>; tools/build_chirpy_setup.ps1 does.

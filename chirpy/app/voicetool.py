@@ -957,7 +957,7 @@ class ResultCard:
         self.win = None
         self._token = None
 
-    def show(self, title, body, buttons=None, seconds=60, on_expire=None, token=None):
+    def show(self, title, body, buttons=None, seconds=60, on_expire=None, token=None, on_close=None):
 
         import win32gui
         previous = win32gui.GetForegroundWindow()
@@ -978,7 +978,14 @@ class ResultCard:
                  wraplength=s(400)).pack(fill="x", pady=(s(4), s(8)))
         row = tk.Frame(frame, bg=self.BG)
         row.pack(fill="x")
-        close_this = lambda shown=win: self.close() if self.win is shown else None
+        def close_this(shown=win, cb=on_close):
+            if self.win is shown:
+                self.close()
+                if cb is not None:
+                    try:
+                        cb()
+                    except Exception:
+                        log.exception("result card close callback failed")
         if buttons:
             actions = [
                 (label, (lambda a=action, c=close_this: (c(), a())) if label == "Close" else (lambda a=action, c=close_this: _run_card_action(c, a)))
@@ -1233,6 +1240,7 @@ class VoiceTool:
         self._card_token_seq = 0
         self._active_copy_token = None
         self._pending_recovery = {}
+        self._tracked_cards = []
 
     def _filter(self, msg, data):
         try:
@@ -1523,8 +1531,15 @@ class VoiceTool:
                 except Exception:
                     log.exception("could not show the clipboard-restore warning on quit")
         with self._card_lock:
+            cancels = [c.get("cancel") for c in self.__dict__.get("_tracked_cards", []) if c.get("cancel") is not None]
+            self.__dict__.setdefault("_tracked_cards", []).clear()
             self._pending_recovery.clear()
             self._active_copy_token = None
+        for cancel_fn in cancels:
+            try:
+                cancel_fn()
+            except Exception:
+                pass
         try:
             if self.card is not None:
                 self.card.close()
@@ -1545,7 +1560,11 @@ class VoiceTool:
     def _card(self, title, body, seconds=60, speak=False, buttons=None, on_expire=None, token=None):
 
         if self.with_ui:
-            self.ui.put(lambda: self.card.show(title, body, buttons=buttons, seconds=seconds, on_expire=on_expire, token=token))
+            on_close = None
+            if token is None and on_expire is None:
+                on_expire = self._restore_top_tracked_card
+                on_close = self._restore_top_tracked_card
+            self.ui.put(lambda: self.card.show(title, body, buttons=buttons, seconds=seconds, on_expire=on_expire, token=token, on_close=on_close))
 
     def _tick(self):
         self._last_tick = time.monotonic()
@@ -2271,54 +2290,123 @@ class VoiceTool:
             else:
                 pending.pop(token, None)
 
+    def _show_card_entry(self, entry):
+        if getattr(self._card, "__func__", None) is VoiceTool._card:
+            self._card(
+                entry["title"],
+                entry["body"],
+                seconds=entry["seconds"],
+                buttons=entry["buttons"],
+                on_expire=lambda tok=entry["token"]: self._release_card_token(tok),
+                token=entry["token"],
+            )
+        else:
+            self._card(entry["title"], entry["body"], seconds=entry["seconds"], buttons=entry["buttons"])
+
+    def _restore_top_tracked_card(self):
+        if self._quitting:
+            return
+        with self._card_lock:
+            cards = self.__dict__.setdefault("_tracked_cards", [])
+            top = dict(cards[-1]) if cards else None
+            self._active_copy_token = top["token"] if top is not None else None
+        if top is not None:
+            self._show_card_entry(top)
+
+    def _drop_tracked_token(self, tok):
+        with self._card_lock:
+            self._clear_pending_recovery(tok)
+            cards = self.__dict__.setdefault("_tracked_cards", [])
+            cards[:] = [c for c in cards if c["token"] != tok]
+            self._active_copy_token = cards[-1]["token"] if cards else None
+
     def _release_card_token(self, tok):
         with self._card_lock:
             self._clear_pending_recovery(tok)
-            if getattr(self, "_active_copy_token", None) == tok:
-                self._active_copy_token = None
+            cards = self.__dict__.setdefault("_tracked_cards", [])
+            removed = any(c["token"] == tok for c in cards)
+            cards[:] = [c for c in cards if c["token"] != tok]
+            top = dict(cards[-1]) if (removed and cards and not self._quitting) else None
+            self._active_copy_token = top["token"] if top is not None else (cards[-1]["token"] if cards else None)
+        if top is not None:
+            self._show_card_entry(top)
 
-    def _show_tracked_card(self, token, title, body, buttons=None, seconds=60, preserve_other_copy=False, recovery_text=None):
-        with self._card_lock:
-            active = getattr(self, "_active_copy_token", None)
-            if preserve_other_copy and active not in (None, token):
-                log.warning("preserved active recovery card instead of overwriting with %s", title)
-                return False
-            if active not in (None, token):
-                self._clear_pending_recovery(active)
-            has_recovery = any(label in ("Copy", "Replace clipboard", "Retry") for label, _ in (buttons or ()))
-            wrapped = []
-            for label, action in (buttons or ()):
-                if label in ("Copy", "Replace clipboard"):
-                    def _wrapped_copy(fn=action, tok=token):
-                        res = fn()
-                        if res is not False:
-                            self._release_card_token(tok)
-                        return res
-                    wrapped.append((label, _wrapped_copy))
-                elif label == "Retry":
-                    def _wrapped_retry(fn=action, tok=token):
-                        res = fn()
-                        if res is True:
-                            self._release_card_token(tok)
-                        return res
-                    wrapped.append((label, _wrapped_retry))
-                elif label == "Close":
-                    def _wrapped_close(fn=action, tok=token):
+    def _wrap_tracked_buttons(self, token, buttons):
+        wrapped = []
+        for label, action in (buttons or ()):
+            if label in ("Copy", "Replace clipboard"):
+                def _wrapped_copy(fn=action, tok=token):
+                    res = fn()
+                    if res is not False:
                         self._release_card_token(tok)
-                        return fn()
-                    wrapped.append((label, _wrapped_close))
+                    return res
+                wrapped.append((label, _wrapped_copy))
+            elif label == "Retry":
+                def _wrapped_retry(fn=action, tok=token):
+                    res = fn()
+                    if res is True:
+                        self._release_card_token(tok)
+                    return res
+                wrapped.append((label, _wrapped_retry))
+            elif label == "Close":
+                def _wrapped_close(fn=action, tok=token):
+                    res = fn()
+                    self._release_card_token(tok)
+                    return res
+                wrapped.append((label, _wrapped_close))
+            else:
+                wrapped.append((label, action))
+        return wrapped
+
+    def _show_tracked_card(self, token, title, body, buttons=None, seconds=60, preserve_other_copy=False, recovery_text=None, cancel_fn=None):
+        with self._card_lock:
+            cards = self.__dict__.setdefault("_tracked_cards", [])
+            active = getattr(self, "_active_copy_token", None)
+            other_active = active not in (None, token) or any(c["token"] != token for c in cards)
+            has_recovery = any(label in ("Copy", "Replace clipboard", "Retry") for label, _ in (buttons or ()))
+            if preserve_other_copy and other_active:
+                if recovery_text is None or not has_recovery:
+                    log.warning("preserved active recovery card instead of overwriting with %s", title)
+                    return False
+                wrapped = self._wrap_tracked_buttons(token, buttons)
+                entry = {
+                    "token": token,
+                    "title": title,
+                    "body": body,
+                    "seconds": seconds,
+                    "buttons": wrapped,
+                    "cancel": cancel_fn,
+                }
+                cards[:] = [c for c in cards if c["token"] != token]
+                if cards:
+                    cards.insert(len(cards) - 1, entry)
                 else:
-                    wrapped.append((label, action))
+                    cards.append(entry)
+                self._pending_recovery[token] = recovery_text
+                log.warning("saved recovery words behind active recovery card for %s", title)
+                return True
+            wrapped = self._wrap_tracked_buttons(token, buttons)
+            entry = {
+                "token": token,
+                "title": title,
+                "body": body,
+                "seconds": seconds,
+                "buttons": wrapped,
+                "cancel": cancel_fn,
+            }
             if has_recovery:
+                cards[:] = [c for c in cards if c["token"] != token]
+                cards.append(entry)
                 self._active_copy_token = token
                 if recovery_text is not None:
                     self._pending_recovery[token] = recovery_text
             else:
                 self._clear_pending_recovery(token)
-                if active == token:
-                    self._active_copy_token = None
-        if getattr(self._card, "__func__", None) is VoiceTool._card:
-            self._card(title, body, seconds=seconds, buttons=wrapped, on_expire=lambda tok=token: self._release_card_token(tok), token=token)
+                cards[:] = [c for c in cards if c["token"] != token]
+                self._active_copy_token = cards[-1]["token"] if cards else None
+                entry = None
+        if entry is not None:
+            self._show_card_entry(entry)
         else:
             self._card(title, body, seconds=seconds, buttons=wrapped)
         return True
@@ -2330,28 +2418,47 @@ class VoiceTool:
         card_title = title or IMAGE_CLIPBOARD_TITLE
         card_body = f"{IMAGE_CLIPBOARD_BODY} {extra_note}".strip() if extra_note else IMAGE_CLIPBOARD_BODY
         retry_lock = threading.Lock()
-        retry_state = {"active": False, "cancelled": False}
+        retry_state = {"active": False, "cancelled": False, "replacing": False}
+
+        def _is_retry_cancelled():
+            with retry_lock:
+                return retry_state["cancelled"] or retry_state["replacing"]
+
+        def _cancel_retry():
+            with retry_lock:
+                retry_state["cancelled"] = True
 
         def _execute_retry():
             succeeded = False
             try:
-                with retry_lock:
-                    if retry_state["cancelled"]:
-                        return False
-                if self._quitting or self._triggers_or_modifiers_held() or clipboard_has_image():
+                if _is_retry_cancelled() or self._quitting or self._triggers_or_modifiers_held() or clipboard_has_image():
+                    return False
+                if _is_retry_cancelled() or self._quitting or self._triggers_or_modifiers_held():
                     return False
                 retry_token = self._next_card_token()
                 ok_retry, _ = self._deliver_now_result(
                     text, target, what, replacing=replacing, kept=kept, dest=dest, copy_text=copy_text,
                     show_card=True, history_unsaved=history_unsaved, card_token=retry_token,
-                    on_retry_typed=on_retry_typed, _from_image_retry=True,
+                    on_retry_typed=on_retry_typed, _from_image_retry=True, cancel_check=_is_retry_cancelled,
                 )
                 if ok_retry:
                     succeeded = True
+                    with retry_lock:
+                        retry_state["cancelled"] = True
                     self._release_card_token(token)
                     if on_retry_typed is not None:
                         on_retry_typed(retry_token)
                     return True
+                if not _is_retry_cancelled():
+                    with self._card_lock:
+                        replaced_by_card = (
+                            retry_token in self._pending_recovery
+                            or any(c["token"] == retry_token for c in self.__dict__.get("_tracked_cards", []))
+                        )
+                    if replaced_by_card:
+                        with retry_lock:
+                            retry_state["cancelled"] = True
+                        self._drop_tracked_token(token)
                 return False
             finally:
                 with retry_lock:
@@ -2361,7 +2468,7 @@ class VoiceTool:
 
         def _retry():
             with retry_lock:
-                if retry_state["active"] or retry_state["cancelled"]:
+                if retry_state["active"] or retry_state["cancelled"] or retry_state["replacing"]:
                     return False
                 if self._quitting or self._triggers_or_modifiers_held():
                     return False
@@ -2378,15 +2485,22 @@ class VoiceTool:
             return _execute_retry()
 
         def _replace_clipboard():
-            res = set_clipboard_text(shown_text, allow_replace_image=True)
-            if res is not False:
+            with retry_lock:
+                if retry_state["cancelled"] or retry_state["replacing"]:
+                    return False
+                retry_state["replacing"] = True
+            res = False
+            try:
+                res = set_clipboard_text(shown_text, allow_replace_image=True)
+            finally:
                 with retry_lock:
-                    retry_state["cancelled"] = True
+                    if res is not False:
+                        retry_state["cancelled"] = True
+                    retry_state["replacing"] = False
             return res
 
         def _close_card():
-            with retry_lock:
-                retry_state["cancelled"] = True
+            _cancel_retry()
 
         self._show_tracked_card(
             token,
@@ -2395,6 +2509,7 @@ class VoiceTool:
             seconds=None,
             buttons=[("Retry", _retry), ("Replace clipboard", _replace_clipboard), ("Close", _close_card)],
             recovery_text=shown_text,
+            cancel_fn=_cancel_retry,
         )
 
     def _recovery_seconds(self, history_unsaved=False):
@@ -2466,8 +2581,10 @@ class VoiceTool:
         )
         return ok
 
-    def _deliver_now_result(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, show_card=True, history_unsaved=False, card_token=None, on_retry_typed=None, _from_image_retry=False):
+    def _deliver_now_result(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, show_card=True, history_unsaved=False, card_token=None, on_retry_typed=None, _from_image_retry=False, cancel_check=None):
 
+        if cancel_check is not None and cancel_check():
+            return False, None
         shown_text = text if copy_text is None else copy_text
         token = card_token or self._next_card_token()
         recovery_seconds = self._recovery_seconds(history_unsaved)
@@ -2475,6 +2592,8 @@ class VoiceTool:
         if problem is None and replacing:
 
             problem = self._delivery_problem(target, self._front_window() or {}, what, replacing, recopy=False, dest=dest)
+        if cancel_check is not None and cancel_check():
+            return False, None
         if problem:
             if show_card:
                 self._show_tracked_card(
@@ -2486,7 +2605,7 @@ class VoiceTool:
                     recovery_text=shown_text,
                 )
             return False, (problem[0], problem[1].rstrip())
-        if self._quitting:
+        if self._quitting or (cancel_check is not None and cancel_check()):
             log.info("%s not typed: Chirpy is closing", what)
             return False, None
 
@@ -2494,7 +2613,7 @@ class VoiceTool:
         baseline = replacing or dest
 
         def _can_paste():
-            if self._quitting or self._triggers_or_modifiers_held():
+            if self._quitting or self._triggers_or_modifiers_held() or (cancel_check is not None and cancel_check()):
                 return False
             p = self._delivery_problem(target, self._front_window() or {}, what, replacing, recopy=False, dest=dest)
             if p is not None:
@@ -2531,7 +2650,7 @@ class VoiceTool:
         last_seen_win_k = [0]
 
         def _can_continue_typing(so_far=""):
-            if self._quitting or self._triggers_or_modifiers_held():
+            if self._quitting or self._triggers_or_modifiers_held() or (cancel_check is not None and cancel_check()):
                 return False
             now = self._front_window() or {}
             here = now.get("hwnd")
@@ -2615,7 +2734,7 @@ class VoiceTool:
                 done_now = delivery_state["done"]
                 typed_now = delivery_state["typed"]
                 body_now = delivery_state["card_body"] or f"Your {what} couldn't be typed cleanly in place right now."
-            if self._quitting or not done_now:
+            if self._quitting or not done_now or (not typed_now and cancel_check is not None and cancel_check()):
                 return
             if typed_now:
                 if history_unsaved:
@@ -2649,6 +2768,8 @@ class VoiceTool:
                 )
 
         with self._delivery_lock:
+            if cancel_check is not None and cancel_check():
+                return False, None
             self._begin_pasting()
             with self._card_lock:
                 self._last_restore_failed = None
@@ -2698,12 +2819,14 @@ class VoiceTool:
                 with self._card_lock:
                     delivery_state["done"] = True
                 log.warning("%s paused: clipboard has an image", what)
-                if not self._quitting and show_card and not _from_image_retry:
+                if not self._quitting and show_card and not _from_image_retry and not (cancel_check is not None and cancel_check()):
                     self._show_image_clipboard_card(
                         token, text, target, what, replacing=replacing, dest=dest, kept=kept,
                         copy_text=copy_text, history_unsaved=history_unsaved, on_retry_typed=on_retry_typed,
                     )
                 return False, (IMAGE_CLIPBOARD_TITLE, IMAGE_CLIPBOARD_BODY)
+            if cancel_check is not None and cancel_check():
+                return False, None
             if ok == "paste_partial":
                 title = "Cleaned text ready"
                 body = "Typing stopped partway because the active box changed or couldn't be verified. Check the text box before copying."

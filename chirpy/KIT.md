@@ -161,7 +161,7 @@ Open the app. Click all four pages, flip Dark mode on Home, choose another key i
 
 Say: "Run the installer in the Sandbox and show me a picture of every page, then the uninstall question." Check every sentence is true. Then: "Where is Setup.exe? I'll install it on my PC now." If Windows warns, choose *More info*, then *Run anyway*: that's normal for a free, unsigned app. (On Windows Home: say "Where is Setup.exe?", run it yourself and check each page against the pictures.)
 
-These screenshots show an earlier setup build. The Chirpy 1.1.1 installer shows version 1.1.1 in its title.
+These screenshots show an earlier setup build. The Chirpy 1.1.2 installer shows version 1.1.2 in its title.
 
 ![Setup: the license page](docs/kit/setup-license.jpg)
 
