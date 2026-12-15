@@ -236,8 +236,7 @@ class API:
         return {"opened": True}
 
     def api_copy(self, text):
-        self.host.copy_text(str(text))
-        return {"copied": True}
+        return {"copied": bool(self.host.copy_text(str(text)))}
 
     def api_quit(self):
         self.host.quit()

@@ -231,14 +231,124 @@ if ($RetireOnly) {   # (Chirpy-Setup.exe, after its install worked)
     exit 0
 }
 
-# A copy already running from this folder (or from the earlier folder) is stopped first (only those copies).
+# A copy already running from this folder (or from the earlier folder) is stopped cleanly first (only Chirpy instances, never unrelated scripts).
 $stopDirs = @($InstallDir) + @(if ($old) { $old })
-$running = Get-CimInstance Win32_Process | Where-Object {
-    $exe = $_.ExecutablePath
-    $_.Name -in 'python.exe', 'pythonw.exe' -and $exe -and
-    ($stopDirs | Where-Object { $exe.StartsWith($_ + '\python\', [StringComparison]::OrdinalIgnoreCase) }) }
-foreach ($p in $running) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
-if ($running) { Start-Sleep -Seconds 1; Say 'Stopped the copy that was running.' }
+function Get-OwnedChirpy([string[]]$dirs) {
+    function Test-IsChirpyCmd([string]$cmd, [string]$norm) {
+        $tokens = New-Object System.Collections.Generic.List[string]
+        $sb = New-Object System.Text.StringBuilder
+        $inQ = $false
+        $hasTok = $false
+        $i = 0
+        $n = $cmd.Length
+        while ($i -lt $n) {
+            $c = $cmd[$i]
+            if ($c -eq [char]92) {
+                $bs = 0
+                while ($i -lt $n -and $cmd[$i] -eq [char]92) { $bs++; $i++ }
+                if ($i -lt $n -and $cmd[$i] -eq [char]34) {
+                    $pairs = [int]($bs / 2)
+                    if ($pairs -gt 0) { [void]$sb.Append(([string][char]92) * $pairs) }
+                    if (($bs % 2) -eq 1) { [void]$sb.Append([char]34) } else { $inQ = -not $inQ }
+                    $hasTok = $true
+                    $i++
+                } else {
+                    [void]$sb.Append(([string][char]92) * $bs)
+                    $hasTok = $true
+                }
+            } elseif ($c -eq [char]34) {
+                $inQ = -not $inQ
+                $hasTok = $true
+                $i++
+            } elseif ((-not $inQ) -and [char]::IsWhiteSpace($c)) {
+                if ($hasTok) { [void]$tokens.Add($sb.ToString()); [void]$sb.Clear(); $hasTok = $false }
+                $i++
+            } else {
+                [void]$sb.Append($c)
+                $hasTok = $true
+                $i++
+            }
+        }
+        if ($hasTok) { [void]$tokens.Add($sb.ToString()) }
+        if ($tokens.Count -lt 2) { return $false }
+        $scriptArg = $null
+        $k = 1
+        while ($k -lt $tokens.Count) {
+            $a = $tokens[$k]
+            if ($a -eq '--') {
+                if (($k + 1) -lt $tokens.Count) { $scriptArg = $tokens[$k + 1] }
+                break
+            }
+            if (($a -cmatch '^-[cm]') -or ($a -eq '-') -or ($a -eq '-h') -or ($a -eq '--help') -or ($a -eq '-V') -or ($a -eq '--version')) {
+                return $false
+            }
+            if (($a -ceq '-W') -or ($a -ceq '-X') -or ($a -eq '--check-hash-based-pycs')) {
+                $k += 2
+                continue
+            }
+            if ($a.StartsWith('-')) { $k++; continue }
+            $scriptArg = $a
+            break
+        }
+        if (-not $scriptArg) { return $false }
+        if (($scriptArg -notmatch '^[A-Za-z]:[\\/]') -and (-not $scriptArg.StartsWith(([string][char]92) + [char]92))) { return $false }
+        try {
+            $cand = [IO.Path]::GetFullPath($scriptArg)
+            return (($cand -ieq ($norm + '\voicetool.py')) -or ($cand -ieq ($norm + '\light_start.py')))
+        } catch { return $false }
+    }
+    return @(Get-CimInstance Win32_Process | Where-Object {
+        $exe = $_.ExecutablePath
+        $cmd = [string]$_.CommandLine
+        if (-not ($_.Name -in 'python.exe', 'pythonw.exe') -or -not $exe -or -not $cmd) { return $false }
+        try { $exeNorm = [IO.Path]::GetFullPath($exe) } catch { return $false }
+        foreach ($d in $dirs) {
+            $norm = [IO.Path]::GetFullPath($d).TrimEnd('\')
+            if (($exeNorm -ieq ($norm + '\python\python.exe') -or $exeNorm -ieq ($norm + '\python\pythonw.exe')) -and (Test-IsChirpyCmd $cmd $norm)) {
+                return $true
+            }
+        }
+        return $false
+    })
+}
+$running = @(Get-OwnedChirpy $stopDirs)
+if ($running.Count) {
+    foreach ($d in $stopDirs) {
+        try {
+            $norm = [IO.Path]::GetFullPath($d).TrimEnd('\').ToLowerInvariant()
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm))) -replace '-', '').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }
+            $ev = $null
+            if ([Threading.EventWaitHandle]::TryOpenExisting(('Local\Chirpy-Stop-' + $hex), [ref]$ev)) {
+                try { [void]$ev.Set() } finally { $ev.Dispose() }
+            }
+        } catch { }
+    }
+    foreach ($p in $running) {
+        try {
+            $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+            if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+        } catch { }
+    }
+    for ($i = 0; $i -lt 30; $i++) {
+        $cur = @(Get-OwnedChirpy $stopDirs)
+        $alive = @($running | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+        if (-not $alive.Count) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    foreach ($m in $running) {
+        $c = @(Get-OwnedChirpy $stopDirs) | Where-Object {
+            $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
+            $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
+        } | Select-Object -First 1
+        if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+    Start-Sleep -Milliseconds 300
+    $rem = @(Get-OwnedChirpy $stopDirs)
+    $stuck = @($running | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+    if ($stuck.Count) { Refuse 'Could not stop the running Chirpy copy cleanly. Close it from its tray icon and run Setup again.' }
+    Say 'Stopped the copy that was running.'
+}
 
 Say "Installing Chirpy to $InstallDir"
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
@@ -257,7 +367,7 @@ if ($CarryOverOnly) {   # (Chirpy-Setup.exe copies the program itself and makes 
     exit 0
 }
 foreach ($part in 'python', 'models') {
-    $null = robocopy (Join-Path $here $part) (Join-Path $InstallDir $part) /MIR /NFL /NDL /NJH /NJS /NP /R:2 /W:1
+    $null = robocopy (Join-Path $here $part) (Join-Path $InstallDir $part) /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1
     if ($LASTEXITCODE -ge 8) { Refuse "Copying $part failed (robocopy $LASTEXITCODE). Nothing else was changed; run Setup again." }
 }
 $app = Join-Path $here 'app'
@@ -273,6 +383,10 @@ Get-ChildItem -LiteralPath $app -Recurse -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
 }
 Copy-Item -LiteralPath (Join-Path $here 'uninstall.ps1') -Destination (Join-Path $InstallDir 'uninstall.ps1') -Force
+$manifestSrc = Join-Path $here 'chirpy-owned.tsv'
+if (Test-Path -LiteralPath $manifestSrc -PathType Leaf) {
+    Copy-Item -LiteralPath $manifestSrc -Destination (Join-Path $InstallDir '.chirpy-owned.tsv') -Force
+}
 foreach ($doc in 'LICENSE.txt', 'THIRD-PARTY-NOTICES.md', 'README.txt') {   # Chirpy's MIT license, the third-party notices and this guide stay with the install
     Copy-Item -LiteralPath (Join-Path $here $doc) -Destination (Join-Path $InstallDir $doc) -Force
 }

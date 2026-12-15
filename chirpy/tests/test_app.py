@@ -60,6 +60,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(corrections, "PENDING", tmp_path / "corrections_pending.json")
     monkeypatch.setattr(corrections, "USUAL", tmp_path / "usual_words.json")
     monkeypatch.setattr(corrections, "_cache", {"mtime": None, "pairs": [], "rules": []})
+    monkeypatch.setattr(vt.usual_words, "_cache", {})
     monkeypatch.setattr(vt, "beep", lambda *a: None)
     monkeypatch.setattr(vt, "paste", lambda text: PASTED.append(text))
     monkeypatch.setattr(vt.win32api, "keybd_event", lambda *a: None)
@@ -83,7 +84,7 @@ def tool(monkeypatch):
     t.light = FakeLight()
     t.taught, t.cards = [], []
     monkeypatch.setattr(t, "_teach", lambda trig: t.taught.append(trig.name))
-    monkeypatch.setattr(t, "_front_window", lambda: {"app": "notepad.exe", "title": "Untitled", "hwnd": 2, "focus": 20})
+    monkeypatch.setattr(t, "_front_window", lambda: {"app": "notepad.exe", "title": "Untitled", "hwnd": 2, "focus": 20, "field_id": (1, 20), "selection_state": ("none", "caret:0:0:init:init")})
     monkeypatch.setattr(t, "_card", lambda title, body, seconds=60, speak=False, buttons=None: t.cards.append((title, body)))
     return t
 
@@ -470,7 +471,7 @@ def with_keys(monkeypatch, dictate=None, teach=None, **more):
     t.taught = []
     t.cards = []
     monkeypatch.setattr(t, "_teach", lambda trig: t.taught.append(trig.name))
-    monkeypatch.setattr(t, "_front_window", lambda: {"app": "notepad.exe", "title": "Untitled", "hwnd": 2, "focus": 20})
+    monkeypatch.setattr(t, "_front_window", lambda: {"app": "notepad.exe", "title": "Untitled", "hwnd": 2, "focus": 20, "field_id": (1, 20), "selection_state": ("none", "caret:0:0:init:init")})
     monkeypatch.setattr(t, "_card", lambda title, body, seconds=60, speak=False, buttons=None: t.cards.append((title, body)))
     monkeypatch.setattr(t, "_watch_mouse", lambda: None)  # (a Right Ctrl key would start the mouse hook)
     return t
@@ -1070,7 +1071,7 @@ def test_the_privacy_wording_promises_only_what_chirpy_can_prove():
 # ---------------------------------------------------------------------------------------------- the owner's punctuation: dictating again
 
 def say(tool, monkeypatch, words, hwnd=2):
-    monkeypatch.setattr(tool, "_front_window", lambda: {"app": "notepad.exe", "title": "Untitled", "hwnd": hwnd, "focus": 20})
+    monkeypatch.setattr(tool, "_front_window", lambda: {"app": "notepad.exe", "title": "Untitled", "hwnd": hwnd, "focus": 20, "field_id": (1, 20), "selection_state": ("none", "caret:0:0:init:init")})
     tool.transcribe = lambda audio: words
     now = time.monotonic()
     key(tool, ALT, True, now)

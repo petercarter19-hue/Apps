@@ -14,13 +14,13 @@
   #error Pass /DPackageDir=<the built package folder, the one that holds Setup.cmd>; tools/build_chirpy_setup.ps1 does.
 #endif
 #ifndef ChirpyVersion
-  #define ChirpyVersion "1.1.0"
+  #define ChirpyVersion "1.1.1"
 #endif
 #ifndef ChirpyBuild
   #define ChirpyBuild "unknown"
 #endif
 #ifndef NumericVersion
-  #define NumericVersion "1.1.0.0"
+  #define NumericVersion "1.1.1.0"
 #endif
 #ifndef ImagesDir
   #error Pass /DImagesDir=<folder with the wizard pictures>; tools/build_chirpy_setup.ps1 does.
@@ -43,6 +43,8 @@ DirExistsWarning=no
 ; (Inno would otherwise re-tick the earlier run's tasks on a silent reinstall, so an unticked sign-in box or /TASKS="" could never be told from the old choice; the wizard re-ticks it itself when the entry exists)
 UsePreviousTasks=no
 PrivilegesRequired=lowest
+; overwrite on upgrade so older releases' broad UninstallDelete rules are never inherited into unins000.dat
+UninstallLogMode=overwrite
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutDir}
@@ -91,9 +93,10 @@ Source: "{#PackageDir}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PackageDir}\VERSION.txt"; DestDir: "{app}"; DestName: ".voicetool-light-from-daily"; Flags: ignoreversion uninsneveruninstall
 
 [InstallDelete]
-; an earlier Setup.cmd install's own uninstaller: Windows' Apps list has this one's now
+; an earlier Setup.cmd install's own uninstaller & inventory: Windows' Apps list has this one's now
 Type: files; Name: "{app}\uninstall.ps1"
 Type: files; Name: "{app}\Uninstall Chirpy.cmd"
+Type: files; Name: "{app}\.chirpy-owned.tsv"
 
 [Icons]
 Name: "{autoprograms}\Chirpy"; Filename: "{app}\python\pythonw.exe"; Parameters: "-s -E ""{app}\voicetool.py"" --settings"; WorkingDir: "{app}"; IconFilename: "{app}\voicetool.ico"; Comment: "Chirpy: talk anywhere and it types. Opens the Chirpy window."
@@ -101,14 +104,6 @@ Name: "{autoprograms}\Chirpy Read Me"; Filename: "{app}\README.txt"; Comment: "W
 
 [Run]
 Filename: "{app}\python\pythonw.exe"; Parameters: "-s -E ""{app}\voicetool.py"" --settings"; WorkingDir: "{app}"; Description: "Start Chirpy now"; Flags: nowait postinstall skipifsilent
-
-[UninstallDelete]
-; what Chirpy made by running (the person's own words, fixes, history and settings are not here: they are asked about)
-Type: filesandordirs; Name: "{app}\python"
-Type: filesandordirs; Name: "{app}\models"
-Type: filesandordirs; Name: "{app}\__pycache__"
-Type: filesandordirs; Name: "{app}\ui"
-Type: files; Name: "{app}\voicetool.log*"
 
 [Code]
 const
@@ -124,6 +119,7 @@ var
   CarriedSignIn: Boolean;
   SignInPreset: Boolean;
   DeleteData: Boolean;
+  UninstallPreFailures: TArrayOfString;
 
 function ChirpyOpenMutex(Access: Cardinal; Inherit: Integer; Name: String): THandle;
   external 'OpenMutexW@kernel32.dll stdcall';
@@ -131,6 +127,11 @@ function ChirpyCloseHandle(Handle: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
 function ChirpySetEnvW(Name, Value: String): Integer;
   external 'SetEnvironmentVariableW@kernel32.dll stdcall';
+function ChirpyGetFileAttributesW(Path: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+function ChirpyCreateFileW(lpFileName: String; dwDesiredAccess, dwShareMode: Cardinal;
+  lpSecurityAttributes: Integer; dwCreationDisposition, dwFlagsAndAttributes: Cardinal; hTemplateFile: THandle): THandle;
+  external 'CreateFileW@kernel32.dll stdcall';
 
 function HasSwitch(Name: String): Boolean;
 var
@@ -424,21 +425,6 @@ begin
       'No deletes them.', mbConfirmation, MB_YESNO or MB_DEFBUTTON1, IDYES) = IDNO;
 end;
 
-procedure DeleteMatching(Dir, Pattern: String);
-var
-  Found: TFindRec;
-begin
-  if FindFirst(Dir + '\' + Pattern, Found) then
-  try
-    repeat
-      if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
-        DeleteFile(Dir + '\' + Found.Name);
-    until not FindNext(Found);
-  finally
-    FindClose(Found);
-  end;
-end;
-
 function AllDigits(S: String; MinLen, MaxLen: Integer): Boolean;
 var
   I: Integer;
@@ -459,14 +445,16 @@ begin
       Result := False;
 end;
 
-// words.txt.<process id>-<8 lowercase hex>.tmp (or corrections.json.): the temporary file a cut-off save leaves (light_files.py)
+// words.txt.<process id>-<8 lowercase hex>.tmp (or corrections.json. / usual_words.json. / config.json.): the temporary file a cut-off save leaves
 function IsGeneratedTemp(Name, Prefix: String): Boolean;
 var
   Rest: String;
   Dash: Integer;
 begin
   Result := False;
-  if (Copy(Name, 1, Length(Prefix)) <> Prefix) or (Copy(Name, Length(Name) - 3, 4) <> '.tmp') then
+  if Length(Name) < Length(Prefix) + 14 then
+    Exit;
+  if (CompareText(Copy(Name, 1, Length(Prefix)), Prefix) <> 0) or (CompareText(Copy(Name, Length(Name) - 3, 4), '.tmp') <> 0) then
     Exit;
   Rest := Copy(Name, Length(Prefix) + 1, Length(Name) - Length(Prefix) - 4);
   Dash := Pos('-', Rest);
@@ -488,17 +476,17 @@ begin
   end;
 end;
 
-// words.damaged-<yyyymmdd>-<hhmmss>[-<n>].txt (or corrections ... .json): the copy of an unreadable file Chirpy keeps. Exactly the
-// name light_files.py makes: a real calendar date (month lengths, leap years) and time, and a suffix only from 2 to 99 (no leading
-// zero), never a user's own look-alike.
-function IsGeneratedCopy(Name, Stem, Ext: String): Boolean;
+// <stem>.<kind>-<yyyymmdd>-<hhmmss>[-<n>].<ext>: the copy of an unreadable or reset file Chirpy keeps (light_files.py / light_keys.py).
+// Exact calendar date (month lengths, leap years) and time, and a suffix only from 2 to 99 (no leading zero), never a user's own look-alike.
+function IsGeneratedCopy(Name, Prefix, Ext: String): Boolean;
 var
-  Prefix, Rest: String;
+  Rest: String;
   Suffix, Year, Month, Day: Integer;
 begin
   Result := False;
-  Prefix := Stem + '.damaged-';
-  if (Copy(Name, 1, Length(Prefix)) <> Prefix) or (Copy(Name, Length(Name) - Length(Ext) + 1, Length(Ext)) <> Ext) then
+  if Length(Name) < Length(Prefix) + Length(Ext) + 15 then
+    Exit;
+  if (CompareText(Copy(Name, 1, Length(Prefix)), Prefix) <> 0) or (CompareText(Copy(Name, Length(Name) - Length(Ext) + 1, Length(Ext)), Ext) <> 0) then
     Exit;
   Rest := Copy(Name, Length(Prefix) + 1, Length(Name) - Length(Prefix) - Length(Ext));
   if (Length(Rest) <> 15) and (Length(Rest) <> 17) and (Length(Rest) <> 18) then
@@ -508,7 +496,7 @@ begin
   Year := StrToIntDef(Copy(Rest, 1, 4), 0);
   Month := StrToIntDef(Copy(Rest, 5, 2), 0);
   Day := StrToIntDef(Copy(Rest, 7, 2), 0);
-  if not ((Year >= 1) and (StrToIntDef(Copy(Rest, 5, 2), 0) >= 1) and (StrToIntDef(Copy(Rest, 5, 2), 0) <= 12) and
+  if not ((Year >= 1) and (Month >= 1) and (Month <= 12) and
           (Day >= 1) and (Day <= DaysInMonth(Year, Month)) and
           (StrToIntDef(Copy(Rest, 10, 2), 99) <= 23) and (StrToIntDef(Copy(Rest, 12, 2), 99) <= 59) and
           (StrToIntDef(Copy(Rest, 14, 2), 99) <= 59)) then
@@ -522,59 +510,488 @@ begin
   Result := (Rest[16] = '-') and AllDigits(Copy(Rest, 17, Length(Rest) - 16), 1, 2) and (Rest[17] <> '0') and (Suffix >= 2) and (Suffix <= 99);
 end;
 
-procedure DeleteGenerated(Dir: String);
+procedure AddFailure(var Failed: TArrayOfString; Name: String);
 var
+  I, N: Integer;
+begin
+  for I := 0 to GetArrayLength(Failed) - 1 do
+    if CompareText(Failed[I], Name) = 0 then
+      Exit;
+  N := GetArrayLength(Failed);
+  SetArrayLength(Failed, N + 1);
+  Failed[N] := Name;
+end;
+
+function IsNotReparsePoint(Path: String): Boolean;
+var
+  Attrs: Cardinal;
+begin
+  Attrs := ChirpyGetFileAttributesW(Path);
+  Result := (Attrs <> $FFFFFFFF) and ((Attrs and $0400) = 0);
+end;
+
+function IsOwnedSoundFile(Name: String): Boolean;
+var
+  Stem, Part: String;
+  P, Dash: Integer;
+begin
+  Result := False;
+  if (Length(Name) < 9) or (CompareText(Copy(Name, Length(Name) - 3, 4), '.wav') <> 0) then
+    Exit;
+  Stem := Copy(Name, 1, Length(Name) - 4);
+  P := Pos('_v', Stem);
+  if (P <= 3) or not AllDigits(Copy(Stem, P + 2, Length(Stem) - P - 1), 1, 6) then
+    Exit;
+  Stem := Copy(Stem, 1, P - 1);
+  while Stem <> '' do
+  begin
+    P := Pos('_', Stem);
+    if P > 0 then
+    begin
+      Part := Copy(Stem, 1, P - 1);
+      Stem := Copy(Stem, P + 1, Length(Stem));
+      if Stem = '' then Exit;
+    end
+    else
+    begin
+      Part := Stem;
+      Stem := '';
+    end;
+    Dash := Pos('-', Part);
+    if (Dash <= 1) or (Dash >= Length(Part)) then Exit;
+    if not (AllDigits(Copy(Part, 1, Dash - 1), 1, 6) and AllDigits(Copy(Part, Dash + 1, Length(Part) - Dash), 1, 6)) then
+      Exit;
+  end;
+  Result := True;
+end;
+
+#ifdef PycManifest
+  #include PycManifest
+#else
+  #include AddBackslash(PackageDir) + "..\chirpy-owned-pyc.iss"
+#endif
+
+function HasLowerSuffix(Low, Suffix: String): Boolean;
+begin
+  Result := (Length(Low) > Length(Suffix)) and
+            (Copy(Low, Length(Low) - Length(Suffix) + 1, Length(Suffix)) = Suffix);
+end;
+
+function ExtractCpython313ModName(Name: String; var ModName: String): Boolean;
+var
+  Low: String;
+begin
+  Result := False;
+  Low := Lowercase(Name);
+  if HasLowerSuffix(Low, '.cpython-313.pyc') then
+    ModName := Copy(Low, 1, Length(Low) - 16)
+  else if HasLowerSuffix(Low, '.cpython-313.opt-1.pyc') then
+    ModName := Copy(Low, 1, Length(Low) - 22)
+  else if HasLowerSuffix(Low, '.cpython-313.opt-2.pyc') then
+    ModName := Copy(Low, 1, Length(Low) - 22)
+  else
+    Exit;
+  Result := (ModName <> '') and (Pos('.cpython-', ModName) = 0);
+end;
+
+function IsBuildOwnedPycFile(RelCacheDir, Name: String): Boolean;
+var
+  ModName: String;
+begin
+  Result := ExtractCpython313ModName(Name, ModName) and IsBuildOwnedPycModule(Lowercase(RelCacheDir), ModName);
+end;
+
+function IsOwnedPycacheFile(Name: String): Boolean;
+begin
+  Result := IsBuildOwnedPycFile('__pycache__', Name);
+end;
+
+function TryDeleteOwnedFile(Dir, Name: String; var Failed: TArrayOfString): Boolean;
+var
+  FullPath: String;
+begin
+  FullPath := Dir + '\' + Name;
+  if not FileExists(FullPath) then
+  begin
+    Result := True;
+    Exit;
+  end;
+  if not IsNotReparsePoint(FullPath) then
+  begin
+    Log('Skipped redirect when removing ' + FullPath);
+    AddFailure(Failed, Name);
+    Result := False;
+    Exit;
+  end;
+  DeleteFile(FullPath);
+  if FileExists(FullPath) then
+  begin
+    Log('Could not remove owned item: ' + FullPath);
+    AddFailure(Failed, Name);
+    Result := False;
+  end
+  else
+  begin
+    Log('Removed owned item: ' + Name);
+    Result := True;
+  end;
+end;
+
+procedure CleanOwnedSounds(var Failed: TArrayOfString);
+var
+  TempDir, SoundsDir: String;
   Found: TFindRec;
 begin
-  if FindFirst(Dir + '\*', Found) then
+  TempDir := RemoveBackslash(ExpandConstant('{%TEMP}'));
+  if TempDir = '' then
+    Exit;
+  SoundsDir := TempDir + '\voicetool-light-sounds';
+  if not DirExists(SoundsDir) then
+    Exit;
+  if not IsNotReparsePoint(SoundsDir) then
+  begin
+    Log('Skipped redirect ' + SoundsDir);
+    AddFailure(Failed, 'voicetool-light-sounds');
+    Exit;
+  end;
+  if FindFirst(SoundsDir + '\*', Found) then
   try
     repeat
-      if (Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0 then
-        if IsGeneratedTemp(Found.Name, 'words.txt.') or IsGeneratedTemp(Found.Name, 'corrections.json.') or
-           IsGeneratedTemp(Found.Name, 'usual_words.json.') or IsGeneratedCopy(Found.Name, 'words', '.txt') or IsGeneratedCopy(Found.Name, 'corrections', '.json') then
-          DeleteFile(Dir + '\' + Found.Name);
+      if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and ((Found.Attributes and $0400) = 0) then
+        if IsOwnedSoundFile(Found.Name) then
+          TryDeleteOwnedFile(SoundsDir, Found.Name, Failed);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  RemoveDir(SoundsDir);
+end;
+
+procedure CleanPycacheFilesInDir(CacheDir, RelCacheDir, ParentDir: String; var Failed: TArrayOfString);
+var
+  Found: TFindRec;
+  ModName: String;
+  KeepUserPy: Boolean;
+begin
+  if not IsBuildOwnedPycDir(Lowercase(RelCacheDir)) then
+    Exit;
+  if not DirExists(CacheDir) then
+    Exit;
+  if not IsNotReparsePoint(CacheDir) then
+  begin
+    Log('Skipped redirect ' + CacheDir);
+    AddFailure(Failed, RelCacheDir);
+    Exit;
+  end;
+  if FindFirst(CacheDir + '\*', Found) then
+  try
+    repeat
+      if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and ((Found.Attributes and $0400) = 0) then
+        if ExtractCpython313ModName(Found.Name, ModName) and IsBuildOwnedPycFile(RelCacheDir, Found.Name) then
+        begin
+          KeepUserPy := FileExists(ParentDir + '\' + ModName + '.py') or FileExists(ParentDir + '\' + ModName + '.pyw');
+          if not KeepUserPy then
+            TryDeleteOwnedFile(CacheDir, Found.Name, Failed);
+        end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+  RemoveDir(CacheDir);
+end;
+
+procedure CleanOwnedPycache(Dir: String; var Failed: TArrayOfString);
+begin
+  CleanPycacheFilesInDir(Dir + '\__pycache__', '__pycache__', Dir, Failed);
+end;
+
+procedure CleanOwnedPyTreeRecursive(SubDir, RelDir: String; Depth: Integer; var Failed: TArrayOfString);
+var
+  Found: TFindRec;
+  Child, ChildRel: String;
+begin
+  if (Depth > 20) or (not DirExists(SubDir)) then
+    Exit;
+  if not IsNotReparsePoint(SubDir) then
+  begin
+    Log('Skipped redirect ' + SubDir);
+    AddFailure(Failed, SubDir);
+    Exit;
+  end;
+  if FindFirst(SubDir + '\*', Found) then
+  try
+    repeat
+      if (Found.Name <> '.') and (Found.Name <> '..') and ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) then
+      begin
+        Child := SubDir + '\' + Found.Name;
+        ChildRel := RelDir + '\' + Found.Name;
+        if CompareText(Found.Name, '__pycache__') = 0 then
+          CleanPycacheFilesInDir(Child, ChildRel, SubDir, Failed)
+        else if IsBuildOwnedPyTreeDir(Lowercase(ChildRel)) then
+        begin
+          if (Found.Attributes and $0400) <> 0 then
+          begin
+            Log('Skipped redirect ' + Child);
+            AddFailure(Failed, Child);
+          end
+          else
+          begin
+            CleanOwnedPyTreeRecursive(Child, ChildRel, Depth + 1, Failed);
+            RemoveDir(Child);
+          end;
+        end;
+      end;
     until not FindNext(Found);
   finally
     FindClose(Found);
   end;
 end;
 
+procedure CleanOwnedRuntimePycache(Dir: String; var Failed: TArrayOfString);
+var
+  PythonDir: String;
+begin
+  PythonDir := Dir + '\python';
+  if not DirExists(PythonDir) then
+    Exit;
+  if not IsNotReparsePoint(PythonDir) then
+  begin
+    Log('Skipped redirect ' + PythonDir);
+    AddFailure(Failed, 'python');
+    Exit;
+  end;
+  CleanOwnedPyTreeRecursive(PythonDir, 'python', 0, Failed);
+  RemoveDir(PythonDir);
+end;
+
+function IsGeneratedDataFile(Name: String): Boolean;
+begin
+  Result := IsGeneratedTemp(Name, 'words.txt.') or
+            IsGeneratedTemp(Name, 'corrections.json.') or
+            IsGeneratedTemp(Name, 'usual_words.json.') or
+            IsGeneratedTemp(Name, 'config.json.') or
+            (CompareText(Name, 'config.json.lock') = 0) or
+            IsGeneratedCopy(Name, 'words.damaged-', '.txt') or
+            IsGeneratedCopy(Name, 'corrections.damaged-', '.json') or
+            IsGeneratedCopy(Name, 'config.damaged-', '.json') or
+            IsGeneratedCopy(Name, 'config.reset-', '.json');
+end;
+
+procedure DeleteGenerated(Dir: String; var Failed: TArrayOfString);
+var
+  Found: TFindRec;
+begin
+  if FindFirst(Dir + '\*', Found) then
+  try
+    repeat
+      if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and ((Found.Attributes and $0400) = 0) then
+        if IsGeneratedDataFile(Found.Name) then
+          TryDeleteOwnedFile(Dir, Found.Name, Failed);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+function TestOwnedFileUnlocked(Dir, Name: String; var Failed: TArrayOfString): Boolean;
+var
+  FullPath: String;
+  Handle: THandle;
+begin
+  Result := True;
+  FullPath := Dir + '\' + Name;
+  if not FileExists(FullPath) then
+    Exit;
+  if not IsNotReparsePoint(FullPath) then
+  begin
+    Log('Skipped redirect during lock check: ' + FullPath);
+    AddFailure(Failed, Name);
+    Result := False;
+    Exit;
+  end;
+  Handle := ChirpyCreateFileW(FullPath, $00010000, 0, 0, 3, $00200080, 0);
+  if (Handle = 0) or (Handle = THandle(-1)) then
+  begin
+    Log('Owned item is in use before uninstall: ' + Name);
+    AddFailure(Failed, Name);
+    Result := False;
+  end
+  else
+    ChirpyCloseHandle(Handle);
+end;
+
+procedure PrecheckOwnedDataLocks(Dir: String; var Failed: TArrayOfString);
+var
+  Found: TFindRec;
+begin
+  TestOwnedFileUnlocked(Dir, 'config.json', Failed);
+  TestOwnedFileUnlocked(Dir, 'words.txt', Failed);
+  TestOwnedFileUnlocked(Dir, 'corrections.json', Failed);
+  TestOwnedFileUnlocked(Dir, 'corrections_pending.json', Failed);
+  TestOwnedFileUnlocked(Dir, 'history.jsonl', Failed);
+  TestOwnedFileUnlocked(Dir, 'usual_words.json', Failed);
+  if FindFirst(Dir + '\*', Found) then
+  try
+    repeat
+      if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) = 0) and ((Found.Attributes and $0400) = 0) then
+        if IsGeneratedDataFile(Found.Name) then
+          TestOwnedFileUnlocked(Dir, Found.Name, Failed);
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+procedure DeleteOwnedDataAndGenerated(Dir: String; var Failed: TArrayOfString);
+begin
+  TryDeleteOwnedFile(Dir, 'config.json', Failed);
+  TryDeleteOwnedFile(Dir, 'words.txt', Failed);
+  TryDeleteOwnedFile(Dir, 'corrections.json', Failed);
+  TryDeleteOwnedFile(Dir, 'corrections_pending.json', Failed);
+  TryDeleteOwnedFile(Dir, 'history.jsonl', Failed);
+  TryDeleteOwnedFile(Dir, 'usual_words.json', Failed);
+  DeleteGenerated(Dir, Failed);   // (only the copies and temporary files Chirpy's own saves name; never a file the person made)
+end;
+
+function OnlyMarkerOrEmpty(Dir, MarkerName: String): Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := True;
+  if not DirExists(Dir) then
+    Exit;
+  if FindFirst(Dir + '\*', Found) then
+  try
+    repeat
+      if (Found.Name <> '.') and (Found.Name <> '..') then
+        if ((Found.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) or (CompareText(Found.Name, MarkerName) <> 0) then
+        begin
+          Result := False;
+          Break;
+        end;
+    until not FindNext(Found);
+  finally
+    FindClose(Found);
+  end;
+end;
+
+function InitializeUninstall: Boolean;
+var
+  Dir, PreList: String;
+  PreFailed: TArrayOfString;
+  I: Integer;
+begin
+  Result := True;
+  Dir := RemoveBackslash(ExpandConstant('{app}'));
+  if not IsNotReparsePoint(Dir) then
+  begin
+    Log('Blocked uninstall on redirect folder ' + Dir);
+    if not UninstallSilent then
+      SuppressibleMsgBox('Chirpy cannot uninstall because the program folder is a link or redirect: ' + Dir, mbError, MB_OK, IDOK);
+    Result := False;
+    Exit;
+  end;
+  if UninstallSilent and HasSwitch('/DELETEDATA') then
+  begin
+    SetArrayLength(PreFailed, 0);
+    PrecheckOwnedDataLocks(Dir, PreFailed);
+    if GetArrayLength(PreFailed) > 0 then
+    begin
+      PreList := '';
+      for I := 0 to GetArrayLength(PreFailed) - 1 do
+        PreList := PreList + '  - ' + PreFailed[I] + #13#10;
+      Log('Aborting silent /DELETEDATA uninstall before commit; locked files: ' + PreList);
+      SuppressibleMsgBox('Chirpy could not remove these items from ' + Dir + ':' + #13#10 + #13#10 +
+        PreList + #13#10 + 'Close any program using them and remove them yourself if you do not want to keep them.',
+        mbError, MB_OK, IDOK);
+      Result := False;
+    end;
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  Dir, Value: String;
-  Code: Integer;
+  Dir, Value, FailedList, ChoiceText, SilentText, DelSwitchText, KeepSwitchText: String;
+  Code, I: Integer;
+  Failed: TArrayOfString;
 begin
   Dir := RemoveBackslash(ExpandConstant('{app}'));
   if CurUninstallStep = usUninstall then
   begin
-    // stop the copy that is running from this folder (only that one), and take away its sign-in entry
-    // (what Stop Chirpy.cmd does, without a command shell: the folder is handed over in an environment variable)
+    SetArrayLength(UninstallPreFailures, 0);
+    // stop only Chirpy instances running from this folder cleanly first, then verify identity & outcome before any fallback
     ChirpySetEnv('CHIRPY_FOLDER', Dir);
-    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-      '-NoProfile -Command "$here = $env:CHIRPY_FOLDER.TrimEnd(''\''); Get-CimInstance Win32_Process | Where-Object { $_.Name -in ''python.exe'',''pythonw.exe'' -and $_.ExecutablePath -and $_.ExecutablePath.StartsWith($here + ''\python\'', [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"',
-      '', SW_HIDE, ewWaitUntilTerminated, Code);
-    Sleep(1000);
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -Command "$here = [IO.Path]::GetFullPath($env:CHIRPY_FOLDER.TrimEnd(''\'')); function Test-IsChirpyCmd([string]$cmd, [string]$norm) { $tokens = New-Object System.Collections.Generic.List[string]; $sb = New-Object System.Text.StringBuilder; $inQ = $false; $hasTok = $false; $i = 0; $n = $cmd.Length; while ($i -lt $n) { $c = $cmd[$i]; if ($c -eq [char]92) { $bs = 0; while ($i -lt $n -and $cmd[$i] -eq [char]92) { $bs++; $i++ }; if ($i -lt $n -and $cmd[$i] -eq [char]34) { $pairs = [int]($bs / 2); if ($pairs -gt 0) { [void]$sb.Append(([string][char]92) * $pairs) }; if (($bs % 2) -eq 1) { [void]$sb.Append([char]34) } else { $inQ = -not $inQ }; $hasTok = $true; $i++ } else { [void]$sb.Append(([string][char]92) * $bs); $hasTok = $true } } elseif ($c -eq [char]34) { $inQ = -not $inQ; $hasTok = $true; $i++ } elseif ((-not $inQ) -and [char]::IsWhiteSpace($c)) { if ($hasTok) { [void]$tokens.Add($sb.ToString()); [void]$sb.Clear(); $hasTok = $false }; $i++ } else { [void]$sb.Append($c); $hasTok = $true; $i++ } }; if ($hasTok) { [void]$tokens.Add($sb.ToString()) }; if ($tokens.Count -lt 2) { return $false }; $scriptArg = $null; $k = 1; while ($k -lt $tokens.Count) { $a = $tokens[$k]; if ($a -eq ''--'') { if (($k + 1) -lt $tokens.Count) { $scriptArg = $tokens[$k + 1] }; break }; if (($a -cmatch ''^-[cm]'') -or ($a -eq ''-'') -or ($a -eq ''-h'') -or ($a -eq ''--help'') -or ($a -eq ''-V'') -or ($a -eq ''--version'')) { return $false }; if (($a -ceq ''-W'') -or ($a -ceq ''-X'') -or ($a -eq ''--check-hash-based-pycs'')) { $k += 2; continue }; if ($a.StartsWith(''-'')) { $k++; continue }; $scriptArg = $a; break }; if (-not $scriptArg) { return $false }; try { if (($scriptArg -notmatch ''^[A-Za-z]:[\\/]'') -and (-not $scriptArg.StartsWith(([string][char]92) + [char]92))) { return $false }; $cand = [IO.Path]::GetFullPath($scriptArg); return (($cand -ieq ($norm + ''\voicetool.py'')) -or ($cand -ieq ($norm + ''\light_start.py''))) } catch { return $false } }; function Get-Chirpy { @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in ''python.exe'',''pythonw.exe'' -and $_.ExecutablePath -and $_.CommandLine -and ([IO.Path]::GetFullPath($_.ExecutablePath) -in ($here + ''\python\python.exe''),($here + ''\python\pythonw.exe'')) -and (Test-IsChirpyCmd ([string]$_.CommandLine) $here) }) }; $matched = @(Get-Chirpy); if (-not $matched.Count) { exit 0 }; $sha = [Security.Cryptography.SHA256]::Create(); try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($here.ToLowerInvariant()))) -replace ''-'', '''').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }; $ev = $null; try { if ([Threading.EventWaitHandle]::TryOpenExisting((''Local\Chirpy-Stop-'' + $hex), [ref]$ev)) { try { [void]$ev.Set() } finally { $ev.Dispose() } } } catch {}; foreach ($p in $matched) { try { $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue; if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() } } catch {} }; for ($i = 0; $i -lt 30; $i++) { $cur = @(Get-Chirpy); $alive = @($matched | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } }); if (-not $alive.Count) { exit 0 }; Start-Sleep -Milliseconds 150 }; foreach ($m in $matched) { $c = @(Get-Chirpy) | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine } | Select-Object -First 1; if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue } }; Start-Sleep -Milliseconds 300; $rem = @(Get-Chirpy); $stuck = @($matched | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } }); if ($stuck.Count) { exit 1 }"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
+      AddFailure(UninstallPreFailures, 'running Chirpy process');
     if RegQueryStringValue(HKCU, RunKey, 'Chirpy', Value) then
       if Pos(Lowercase(Dir + '\'), Lowercase(Value)) > 0 then
-        RegDeleteValue(HKCU, RunKey, 'Chirpy');
-    DelTree(ExpandConstant('{%TEMP}') + '\voicetool-light-sounds', True, True, True);
+        if not RegDeleteValue(HKCU, RunKey, 'Chirpy') then
+          AddFailure(UninstallPreFailures, 'sign-in entry (Chirpy)');
+    CleanOwnedSounds(UninstallPreFailures);
     DeleteData := AskDeleteData;
+    if UninstallSilent then SilentText := 'True' else SilentText := 'False';
+    if HasSwitch('/DELETEDATA') then DelSwitchText := 'True' else DelSwitchText := 'False';
+    if HasSwitch('/KEEPDATA') then KeepSwitchText := 'True' else KeepSwitchText := 'False';
+    if DeleteData then ChoiceText := 'True' else ChoiceText := 'False';
+    Log('Uninstall target: ' + Dir + '; Silent=' + SilentText + '; /DELETEDATA=' + DelSwitchText + '; /KEEPDATA=' + KeepSwitchText + '; DeleteData=' + ChoiceText);
+    if DeleteData then
+    begin
+      if not IsNotReparsePoint(Dir) then
+      begin
+        Log('Skipped redirect install folder during usUninstall data removal: ' + Dir);
+        AddFailure(UninstallPreFailures, Dir);
+      end
+      else
+        DeleteOwnedDataAndGenerated(Dir, UninstallPreFailures);
+    end;
   end;
-  if (CurUninstallStep = usPostUninstall) and DeleteData then
+  if CurUninstallStep = usPostUninstall then
   begin
-    DeleteFile(Dir + '\config.json');
-    DeleteFile(Dir + '\words.txt');
-    DeleteFile(Dir + '\corrections.json');
-    DeleteFile(Dir + '\corrections_pending.json');
-    DeleteFile(Dir + '\history.jsonl');
-    DeleteFile(Dir + '\usual_words.json');
-    DeleteMatching(Dir, 'config.damaged-*.json');
-    DeleteMatching(Dir, 'config.reset-*.json');
-    DeleteMatching(Dir, 'config.backup*');
-    DeleteMatching(Dir, 'config.json.*');   // (the save lock file, and a temporary file a cut-off save may leave)
-    DeleteGenerated(Dir);   // (only the copies and temporary files Chirpy's own saves name; never a file the person made)
-    DelTree(Dir + '\recordings', True, True, True);
-    DeleteFile(Dir + '\' + Marker);
-    RemoveDir(Dir);
+    SetArrayLength(Failed, 0);
+    for I := 0 to GetArrayLength(UninstallPreFailures) - 1 do
+      AddFailure(Failed, UninstallPreFailures[I]);
+    if not IsNotReparsePoint(Dir) then
+    begin
+      Log('Skipped redirect install folder ' + Dir);
+      AddFailure(Failed, Dir);
+    end
+    else
+    begin
+      CleanOwnedPycache(Dir, Failed);
+      CleanOwnedRuntimePycache(Dir, Failed);
+      RemoveDir(Dir + '\ui');
+      if DirExists(Dir + '\models') and IsNotReparsePoint(Dir + '\models') then
+      begin
+        if DirExists(Dir + '\models\parakeet-tdt-0.6b-v2') and IsNotReparsePoint(Dir + '\models\parakeet-tdt-0.6b-v2') then
+          RemoveDir(Dir + '\models\parakeet-tdt-0.6b-v2');
+        RemoveDir(Dir + '\models');
+      end;
+      TryDeleteOwnedFile(Dir, 'voicetool.log', Failed);
+      TryDeleteOwnedFile(Dir, 'voicetool.log.1', Failed);
+      TryDeleteOwnedFile(Dir, 'voicetool.log.2', Failed);
+      if DeleteData then
+      begin
+        if (GetArrayLength(Failed) = 0) and OnlyMarkerOrEmpty(Dir, Marker) then
+        begin
+          TryDeleteOwnedFile(Dir, Marker, Failed);
+          if GetArrayLength(Failed) = 0 then
+            RemoveDir(Dir);
+        end
+        else
+          Log('Preserved install marker in ' + Dir + ' because owned failures or leftover files remain');
+      end;
+    end;
+    if GetArrayLength(Failed) > 0 then
+    begin
+      FailedList := '';
+      for I := 0 to GetArrayLength(Failed) - 1 do
+        FailedList := FailedList + '  - ' + Failed[I] + #13#10;
+      Log('Uninstall could not remove owned items from ' + Dir + ': ' + FailedList);
+      SuppressibleMsgBox('Chirpy could not remove these items from ' + Dir + ':' + #13#10 + #13#10 +
+        FailedList + #13#10 + 'Close any program using them and remove them yourself if you do not want to keep them.',
+        mbError, MB_OK, IDOK);
+    end;
   end;
 end;

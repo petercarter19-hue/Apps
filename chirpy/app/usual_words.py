@@ -79,21 +79,26 @@ def _indexed(pairs):
         second.setdefault(b, []).append((a, count))
     return first, second
 
+def _stat_sig(info):
+    return (info.st_mtime_ns, getattr(info, "st_ctime_ns", 0), info.st_size, getattr(info, "st_ino", 0))
+
+
 def _load(path):
 
-    try:
-        info = os.stat(path)
-    except OSError:
-        _cache.pop(str(path), None)
-        return None, None
-    signature = (info.st_mtime_ns, info.st_size)
-    hit = _cache.get(str(path))
-    if hit and hit[0] == signature:
-        return hit[1], hit[2]
-    data = _read(path)
-    index = _indexed(data["pairs"]) if data else None
-    _cache[str(path)] = (signature, data, index)
-    return data, index
+    with LOCK:
+        try:
+            info = os.stat(path)
+        except OSError:
+            _cache.pop(str(path), None)
+            return None, None
+        signature = _stat_sig(info)
+        hit = _cache.get(str(path))
+        if hit and hit[0] == signature:
+            return hit[1], hit[2]
+        data = _read(path)
+        index = _indexed(data["pairs"]) if data else None
+        _cache[str(path)] = (signature, data, index)
+        return data, index
 
 def _add(data, text):
     tokens = _tokens(text)[:MAX_TEXT_WORDS]
@@ -197,7 +202,15 @@ def count_dictation(path, text, history=None, on=True, changed=False):
         else:
             _add(data, text)
         _trim(data)
-        return _write(path, data)
+        ok = _write(path, data)
+        if ok:
+            try:
+                sig = _stat_sig(os.stat(path))
+            except OSError:
+                _cache.pop(str(path), None)
+            else:
+                _cache[str(path)] = (sig, data, _indexed(data["pairs"]))
+        return ok
 
 def _alike(a, b):
     return len(a) >= MIN_LENGTH and len(b) >= MIN_LENGTH and abs(len(a) - len(b)) <= 3 and difflib.SequenceMatcher(None, a, b).ratio() >= LIKE

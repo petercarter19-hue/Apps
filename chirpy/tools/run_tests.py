@@ -16,12 +16,25 @@ HERE = Path(__file__).resolve().parent.parent  # the chirpy folder
 
 def main():
     with tempfile.TemporaryDirectory(prefix="chirpy-tests-") as tmp:
-        inside = Path(tmp) / "app"
+        tmp_path = Path(tmp)
+        inside = tmp_path / "app"
         shutil.copytree(HERE / "app", inside, ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(HERE / "installer", tmp_path / "installer")
+        shutil.copytree(HERE / "tools", tmp_path / "tools", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copy(HERE / "LICENSE", tmp_path / "LICENSE")
+        shutil.copy(HERE / "THIRD-PARTY-NOTICES.md", tmp_path / "THIRD-PARTY-NOTICES.md")
         shutil.copy(HERE / "tests" / "test_app.py", inside / "test_light_inside.py")
-        run = subprocess.run([sys.executable, "-s", "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_light_inside.py",
-                              "--basetemp", str(Path(tmp) / "t")], cwd=inside)
-        return run.returncode
+        shutil.copy(HERE / "tests" / "test_repairs.py", tmp_path / "test_repairs_inside.py")
+        base_args = [sys.executable, "-s", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                     "--basetemp", str(tmp_path / "t")]
+        try:
+            run_app = subprocess.run(base_args + ["test_light_inside.py"], cwd=inside)
+            if run_app.returncode != 0:
+                return run_app.returncode
+        finally:
+            (inside / "test_light_inside.py").unlink(missing_ok=True)
+        run_repairs = subprocess.run(base_args + [str(tmp_path / "test_repairs_inside.py")], cwd=tmp_path)
+        return run_repairs.returncode
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ except ImportError:
     msvcrt = None
     import fcntl
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 DEFAULT_DICTATE = "alt_l"
 DEFAULT_TEACH = "alt_l"
