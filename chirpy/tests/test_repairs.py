@@ -5532,11 +5532,33 @@ def test_rc12_1_successive_recoveries_and_interleaved_notice_keep_all_takes_in_m
     assert tool_ui.card.win is not None and tool_ui.card._token == tok_third
     assert set(tool_ui._pending_recovery.values()) == {"Unsaved third"}
 
-    # Also test Second take arrives via UI, then normal _quit() clears ALL pending words:
+    # Also test notice expiry (_after_cb) restores Take 3 card cleanly:
+    tool_ui._card("No microphone", vt.MIC_TEXT, seconds=30)
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    tool_ui.card.win._after_cb()
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    assert tool_ui.card.win is not None and tool_ui.card._token == tok_third
+
+    # Also test Second take arrives via UI, replacing/dismissing Take 4 restores Take 3, and _quit() clears ALL pending words:
     tool_ui._deliver_now_result("Unsaved fourth", 20, "dictation", dest=dest2, history_unsaved=True)
     while not tool_ui.ui.empty():
         tool_ui.ui.get_nowait()()
     assert set(tool_ui._pending_recovery.values()) == {"Unsaved third", "Unsaved fourth"}
+    assert tool_ui.card._token != tok_third
+    close_fourth = next(
+        b for f in tool_ui.card.win.children for row in f.children for b in row.children if b.kw.get("text") == "Close"
+    )
+    close_fourth.kw["command"]()
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    assert tool_ui.card.win is not None and tool_ui.card._token == tok_third
+    assert set(tool_ui._pending_recovery.values()) == {"Unsaved third"}
+    tool_ui._deliver_now_result("Unsaved fifth", 20, "dictation", dest=dest2, history_unsaved=True)
+    while not tool_ui.ui.empty():
+        tool_ui.ui.get_nowait()()
+    assert set(tool_ui._pending_recovery.values()) == {"Unsaved third", "Unsaved fifth"}
     tool_ui._quit()
     assert tool_ui._pending_recovery == {}
     assert cb_ui.data == {2: 888999}
@@ -5718,6 +5740,361 @@ def test_rc12_2_close_and_replace_cancel_stalled_retry_through_pre_input_guard(m
         tool.ui.get_nowait()()
     assert pasted == ["sixth"]
     assert tool.card.win is None and tool._pending_recovery == {}
+
+
+def _make_fake_ui_tk(monkeypatch):
+    import win32gui
+
+    class FakeUiWidget:
+        def __init__(self, parent=None, **kw):
+            self.parent, self.kw, self.children = parent, kw, []
+            if parent is not None:
+                parent.children.append(self)
+        def pack(self, **kw): return self
+        def configure(self, **kw): pass
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def update_idletasks(self): pass
+        def update(self): pass
+        def geometry(self, g): pass
+        def winfo_reqwidth(self): return 320
+        def winfo_reqheight(self): return 120
+        def winfo_id(self): return 42
+        def after(self, ms, fn): self._after_cb = fn
+        def destroy(self): pass
+
+    monkeypatch.setattr(vt, "tk", SimpleNamespace(Toplevel=FakeUiWidget, Frame=FakeUiWidget, Label=FakeUiWidget, Button=FakeUiWidget))
+    monkeypatch.setattr(vt.screen_layout, "work_area_and_dpi", lambda: ((0, 0, 1920, 1040), 96))
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "GetParent", lambda h: 0)
+    monkeypatch.setattr(win32gui, "GetWindowLong", lambda h, i: 0)
+    monkeypatch.setattr(win32gui, "SetWindowLong", lambda h, i, v: 0)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+    return FakeUiWidget
+
+
+def _find_card_btn(card_win, label):
+    return next(b for f in card_win.children for row in f.children for b in row.children if b.kw.get("text") == label)
+
+
+def test_rc12_3_stalled_front_window_and_clipboard_open_cancel_real_paste_and_unicode(monkeypatch, isolated_env):
+    """Real paste() and _send_unicode_text(): stalled _front_window() and _open_clipboard() must cancel on Close and Replace."""
+    FakeUiWidget = _make_fake_ui_tk(monkeypatch)
+    monkeypatch.setattr(vt, "_UNICODE_KEY_DELAY", 0.0)
+    monkeypatch.setattr(vt.time, "sleep", lambda s: None)
+    vt.CONFIG["keep_history"] = False
+
+    def _run_unicode_stall_case(stall_on_call, action_label):
+        cb = FakeClipboard({2: 111})
+        wire_fake_clipboard(monkeypatch, cb)
+        si = wire_fake_send_input(monkeypatch)
+        taps = []
+
+        class FakeController:
+            def pressed(self, key):
+                class _Ctx:
+                    def __enter__(self_c): return self_c
+                    def __exit__(self_c, *a): return False
+                return _Ctx()
+            def tap(self, key):
+                taps.append(key)
+
+        monkeypatch.setattr(vt.keyboard, "Controller", FakeController)
+
+        tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "AB", with_ui=True)
+        tool.light = FakeLight()
+        tool.light.root = SimpleNamespace(destroy=lambda: None)
+        tool.light.window = SimpleNamespace(destroy=lambda: None)
+        tool.card = vt.ResultCard(FakeUiWidget())
+
+        probe_count = {"n": 0}
+        stall_entered = threading.Event()
+        stall_release = threading.Event()
+        typed_progress = {"n": 0}
+
+        def _front_win():
+            idx = probe_count["n"]
+            probe_count["n"] += 1
+            if idx == stall_on_call:
+                stall_entered.set()
+                stall_release.wait(timeout=2.0)
+            caret_pos = len(si.text()) if idx >= 2 else 0
+            left_win = "" if caret_pos == 0 else si.text()
+            return {
+                **verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes", selection_state=("none", f"caret:{caret_pos}:10")),
+                "caret_window": (left_win, ""),
+            }
+
+        monkeypatch.setattr(tool, "_front_window", _front_win)
+        dest = {**verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes", selection_state=("none", "caret:0:10")), "caret_window": ("", "")}
+        tool._deliver_now_result("AB", 10, "dictation", dest=dest)
+        while not tool.ui.empty():
+            tool.ui.get_nowait()()
+        assert tool.card.win is not None
+
+        # Clear image and put CF_HDROP (non-text fallback) so real vt.paste() calls real vt._send_unicode_text()
+        probe_count["n"] = 0
+        cb.data = {15: ("file.txt",)}
+        cb.seq += 1
+        _find_card_btn(tool.card.win, "Retry").kw["command"]()
+        if stall_on_call is not None:
+            assert stall_entered.wait(timeout=1.5), f"Stall call {stall_on_call} never reached"
+        if action_label is not None:
+            _find_card_btn(tool.card.win, action_label).kw["command"]()
+            assert tool._pending_recovery == {}
+            assert tool.card.win is None
+        stall_release.set()
+        if getattr(tool, "_retry_thread", None) is not None:
+            tool._retry_thread.join(timeout=2.0)
+        while not tool.ui.empty():
+            tool.ui.get_nowait()()
+        return si.text(), dict(cb.data), taps, tool.card.win, dict(tool._pending_recovery)
+
+    # First verify baseline without cancellation emits full "AB"
+    out_ok, _, _, card_ok, pend_ok = _run_unicode_stall_case(None, None)
+    assert out_ok == "AB" and card_ok is None and pend_ok == {}
+
+    # During _execute_retry -> paste() -> _send_unicode_text():
+    # call 0: _deliver_now_result entry (L2591)
+    # call 1: paste entry (L444 -> _can_paste)
+    # call 2: _send_unicode_text early guard (L373 -> _can_paste)
+    # call 3: _send_unicode_text inside _SEND_INPUT_LOCK before char 0 'A' (L383 -> _can_paste)
+    # call 4: _send_unicode_text mid_check before char 1 'B' (L388 -> _can_continue_typing)
+    assert _run_unicode_stall_case(2, "Close")[0] == ""
+    assert _run_unicode_stall_case(2, "Replace clipboard")[0] == ""
+    # Stalled inside _can_paste right before char 0 'A' (line 383 -> 2618): MUST emit 0 chars!
+    out_c3, cb_c3, _, card_c3, pend_c3 = _run_unicode_stall_case(3, "Close")
+    assert out_c3 == "" and card_c3 is None and pend_c3 == {}, f"Emitted {out_c3!r} on stalled _can_paste + Close"
+    out_r3, cb_r3, _, card_r3, pend_r3 = _run_unicode_stall_case(3, "Replace clipboard")
+    assert out_r3 == "" and cb_r3.get(13) == "AB" and card_r3 is None and pend_r3 == {}, f"Emitted {out_r3!r} on stalled _can_paste + Replace"
+    # Stalled inside _can_continue_typing right before char 1 'B' (line 388 -> 2655): MUST NOT emit 'B'!
+    out_c4, cb_c4, _, card_c4, pend_c4 = _run_unicode_stall_case(4, "Close")
+    assert out_c4 == "A" and card_c4 is None and pend_c4 == {}, f"Emitted {out_c4!r} on stalled _can_continue_typing + Close"
+    out_r4, cb_r4, _, card_r4, pend_r4 = _run_unicode_stall_case(4, "Replace clipboard")
+    assert out_r4 == "A" and cb_r4.get(13) == "AB" and card_r4 is None and pend_r4 == {}, f"Emitted {out_r4!r} on stalled _can_continue_typing + Replace"
+
+    # Ctrl+V route: stalled on final _front_window() INSIDE kb.pressed(ctrl) before kb.tap("v") (L712 -> 2618)
+    for action_label in ("Close", "Replace clipboard"):
+        cb = FakeClipboard({2: 222})
+        wire_fake_clipboard(monkeypatch, cb)
+        taps = []
+
+        class FakeCtrl:
+            def pressed(self, key):
+                class _Ctx:
+                    def __enter__(self_c): return self_c
+                    def __exit__(self_c, *a): return False
+                return _Ctx()
+            def tap(self, key):
+                taps.append(key)
+
+        monkeypatch.setattr(vt.keyboard, "Controller", FakeCtrl)
+        tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "AB", with_ui=True)
+        tool.light = FakeLight()
+        tool.light.root = SimpleNamespace(destroy=lambda: None)
+        tool.light.window = SimpleNamespace(destroy=lambda: None)
+        tool.card = vt.ResultCard(FakeUiWidget())
+
+        probe_n = {"n": 0}
+        stall_in = threading.Event()
+        stall_go = threading.Event()
+
+        def _front_ctrl():
+            idx = probe_n["n"]
+            probe_n["n"] += 1
+            # During Ctrl+V paste(): call 0=L2591, call 1=L444, call 2=L687, call 3=L702, call 4=L712 (inside kb.pressed(ctrl))
+            if idx == 4:
+                stall_in.set()
+                stall_go.wait(timeout=2.0)
+            return {**verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes", selection_state=("none", "caret:0:10")), "caret_window": ("", "")}
+
+        monkeypatch.setattr(tool, "_front_window", _front_ctrl)
+        dest = {**verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes", selection_state=("none", "caret:0:10")), "caret_window": ("", "")}
+        tool._deliver_now_result("AB", 10, "dictation", dest=dest)
+        while not tool.ui.empty():
+            tool.ui.get_nowait()()
+        probe_n["n"] = 0
+        cb.data = {13: "Original"}
+        cb.seq += 1
+        _find_card_btn(tool.card.win, "Retry").kw["command"]()
+        assert stall_in.wait(timeout=1.5)
+        _find_card_btn(tool.card.win, action_label).kw["command"]()
+        stall_go.set()
+        if getattr(tool, "_retry_thread", None) is not None:
+            tool._retry_thread.join(timeout=2.0)
+        while not tool.ui.empty():
+            tool.ui.get_nowait()()
+        assert taps == [], f"Cancelled Retry sent Ctrl+V during {action_label}: {taps!r}"
+        expected_clip = "Original" if action_label == "Close" else "AB"
+        assert cb.data.get(13) == expected_clip
+        assert tool.card.win is None and tool._pending_recovery == {}
+
+    # Real paste() stalled in _open_clipboard(): Close and Replace MUST emit 0 EmptyClipboard() and 0 kb.tap("v")!
+    for action_label in ("Close", "Replace clipboard"):
+        cb = FakeClipboard({2: 333})
+        wire_fake_clipboard(monkeypatch, cb)
+        open_entered = threading.Event()
+        open_release = threading.Event()
+        orig_open = cb.open
+        gate_open = {"active": False}
+
+        def gated_open():
+            if gate_open["active"] and tool._pasting:
+                gate_open["active"] = False
+                open_entered.set()
+                open_release.wait(timeout=2.0)
+            return orig_open()
+
+        monkeypatch.setattr(vt.win32clipboard, "OpenClipboard", gated_open)
+        taps = []
+        monkeypatch.setattr(vt.keyboard, "Controller", lambda: SimpleNamespace(
+            pressed=lambda k: SimpleNamespace(__enter__=lambda s: s, __exit__=lambda s, *a: False),
+            tap=lambda k: taps.append(k),
+        ))
+        tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "New words", with_ui=True)
+        tool.light = FakeLight()
+        tool.light.root = SimpleNamespace(destroy=lambda: None)
+        tool.light.window = SimpleNamespace(destroy=lambda: None)
+        tool.card = vt.ResultCard(FakeUiWidget())
+        monkeypatch.setattr(tool, "_front_window", lambda: verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes"))
+        tool._deliver_now_result("New words", 10, "dictation", dest=verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes"))
+        while not tool.ui.empty():
+            tool.ui.get_nowait()()
+        cb.data = {13: "Keep me"}
+        cb.seq += 1
+        cb.empty_calls = 0
+        gate_open["active"] = True
+        _find_card_btn(tool.card.win, "Retry").kw["command"]()
+        assert open_entered.wait(timeout=1.5)
+        _find_card_btn(tool.card.win, action_label).kw["command"]()
+        open_calls_before_release = cb.empty_calls
+        open_release.set()
+        if getattr(tool, "_retry_thread", None) is not None:
+            tool._retry_thread.join(timeout=2.0)
+        while not tool.ui.empty():
+            tool.ui.get_nowait()()
+        assert taps == []
+        if action_label == "Close":
+            assert cb.empty_calls == 0 and cb.data == {13: "Keep me"}
+        else:
+            assert cb.empty_calls == open_calls_before_release and cb.data.get(13) == "New words"
+        assert tool.card.win is None and tool._pending_recovery == {}
+
+
+def test_rc12_4_atomic_retry_card_replacement_and_restore_warning(monkeypatch, isolated_env):
+    """Atomic Retry card replacement: no resurrection after Close/Replace/Quit or closing replacement, and cancelled restore failure warns without recovery words."""
+    FakeUiWidget = _make_fake_ui_tk(monkeypatch)
+    vt.CONFIG["keep_history"] = False
+
+    # Case 1: Earlier take 1 stacked behind image take 2 -> Retry fails on switched window -> Close replacement card:
+    # must restore take 1 cleanly and NEVER resurrect image take 2!
+    cb = FakeClipboard({2: 444})
+    wire_fake_clipboard(monkeypatch, cb)
+    tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "take", with_ui=True)
+    tool.light = FakeLight()
+    tool.light.root = SimpleNamespace(destroy=lambda: None)
+    tool.light.window = SimpleNamespace(destroy=lambda: None)
+    tool.card = vt.ResultCard(FakeUiWidget())
+
+    dest1 = verified_win(hwnd=10, title="Notes", focus=100, field_id="field:notes")
+    dest2 = verified_win(hwnd=20, title="Browser", focus=200, field_id="field:browser")
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(dest1))
+    tool._deliver_now_result("Take 1 words", 10, "dictation", dest=dest1)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    tok1 = tool.card._token
+
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(dest2))
+    tool._deliver_now_result("Take 2 words", 20, "dictation", dest=dest2)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    tok2 = tool.card._token
+    assert tok2 != tok1 and set(tool._pending_recovery.values()) == {"Take 1 words", "Take 2 words"}
+
+    # Now clipboard no longer has image, user switched back to dest1 (mismatch for take 2 -> Retry shows replacement card)
+    cb.data = {13: "User clip"}
+    cb.seq += 1
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(dest1))
+    _find_card_btn(tool.card.win, "Retry").kw["command"]()
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    # Replacement card is visible with tok_rep != tok2, and tok2 MUST already be gone from _tracked_cards & _pending_recovery!
+    tok_rep = tool.card._token
+    assert tok_rep not in (None, tok1, tok2)
+    assert set(tool._pending_recovery.values()) == {"Take 1 words", "Take 2 words"}
+    assert all(c["token"] != tok2 for c in tool._tracked_cards)
+    _find_card_btn(tool.card.win, "Close").kw["command"]()
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert tool.card._token == tok1, f"Closing Retry replacement resurrected tok2 ({tok2}) instead of tok1 ({tok1})!"
+    assert set(tool._pending_recovery.values()) == {"Take 1 words"}
+    _find_card_btn(tool.card.win, "Close").kw["command"]()
+    assert tool.card.win is None and tool._pending_recovery == {}
+
+    # Case 2: Cancel right before _show_tracked_card on Retry failure -> cancelled Retry MUST NOT repopulate _pending_recovery or open a card!
+    cb.data = {2: 555}
+    cb.seq += 1
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(dest2))
+    tool._deliver_now_result("Race words", 20, "dictation", dest=dest2)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+
+    stall_show = threading.Event()
+    go_show = threading.Event()
+    orig_show = tool._show_tracked_card
+
+    def gated_show(*a, **kw):
+        if kw.get("replace_token") is not None or (len(a) > 1 and a[1] == "Not typed: you switched windows"):
+            stall_show.set()
+            go_show.wait(timeout=2.0)
+        return orig_show(*a, **kw)
+
+    monkeypatch.setattr(tool, "_show_tracked_card", gated_show)
+    cb.data = {13: "Clean"}
+    cb.seq += 1
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(dest1))
+    _find_card_btn(tool.card.win, "Retry").kw["command"]()
+    assert stall_show.wait(timeout=1.5)
+    _find_card_btn(tool.card.win, "Close").kw["command"]()
+    assert tool._pending_recovery == {} and tool.card.win is None
+    go_show.set()
+    if getattr(tool, "_retry_thread", None) is not None:
+        tool._retry_thread.join(timeout=2.0)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    assert tool.card.win is None and tool._pending_recovery == {}
+    monkeypatch.setattr(tool, "_show_tracked_card", orig_show)
+
+    # Case 3: Sync/async clipboard restore failure on cancelled Retry still warns "Clipboard wasn't restored" WITHOUT dismissed words!
+    tool._deliver_now_result("Secret dismissed", 20, "dictation", dest=dest2)
+    while not tool.ui.empty():
+        tool.ui.get_nowait()()
+    captured_cards = []
+    orig_card = tool._card
+    monkeypatch.setattr(tool, "_card", lambda *a, **kw: captured_cards.append((a, kw)))
+    # Simulate _deliver_now_result calling on_restore_failed when paste() failed rollback right as Retry was cancelled
+    cancel_flag = {"v": False}
+
+    def paste_fail_rollback(txt, should_continue=None, on_restore_failed=None):
+        cancel_flag["v"] = True
+        if on_restore_failed is not None:
+            on_restore_failed("format_error")
+        return False
+
+    paste_fail_rollback._supports_should_continue = True
+    paste_fail_rollback._supports_on_restore_failed = True
+    monkeypatch.setattr(vt, "paste", paste_fail_rollback)
+    monkeypatch.setattr(tool, "_front_window", lambda: dict(dest2))
+    tool._deliver_now_result("Secret dismissed", 20, "dictation", dest=dest2, show_card=False, cancel_check=lambda: cancel_flag["v"])
+    assert any(a[0] == "Clipboard wasn't restored" for a, _ in captured_cards)
+    for a, kw in captured_cards:
+        assert "Secret dismissed" not in (a[1] if len(a) > 1 else "")
+        assert all(lbl != "Copy" for lbl, _ in (kw.get("buttons") or ()))
+    monkeypatch.setattr(tool, "_card", orig_card)
+    tool._quit()
+    assert tool._pending_recovery == {} and tool._tracked_cards == []
 
 
 

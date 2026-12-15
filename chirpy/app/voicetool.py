@@ -370,7 +370,9 @@ def _char_unicode_events(ch):
 
 def _send_unicode_text(text, should_continue=None):
     """Fallback typing via SendInput KEYEVENTF_UNICODE without touching the clipboard."""
-    if should_continue is not None and not should_continue():
+    is_cancelled_fn = getattr(should_continue, "_is_cancelled", None)
+    input_lock = getattr(should_continue, "_input_lock", None)
+    if (should_continue is not None and not should_continue()) or (is_cancelled_fn is not None and is_cancelled_fn()):
         return False
     if not text:
         return True
@@ -380,7 +382,7 @@ def _send_unicode_text(text, should_continue=None):
     accepts_so_far = bool(getattr(mid_check, "_accepts_so_far", False))
     emitted = 0
     with _SEND_INPUT_LOCK:
-        if should_continue is not None and not should_continue():
+        if (should_continue is not None and not should_continue()) or (is_cancelled_fn is not None and is_cancelled_fn()):
             return False
         pos = 0
         while pos < len(normalized):
@@ -389,9 +391,17 @@ def _send_unicode_text(text, should_continue=None):
                 if not ok_mid:
                     return "paste_partial"
             events = _char_unicode_events(normalized[pos])
-            pos += 1
             arr = (_INPUT * len(events))(*events)
-            sent = user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+            if input_lock is not None:
+                with input_lock:
+                    if is_cancelled_fn is not None and is_cancelled_fn():
+                        return "paste_partial" if emitted else False
+                    sent = user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+            else:
+                if is_cancelled_fn is not None and is_cancelled_fn():
+                    return "paste_partial" if emitted else False
+                sent = user32.SendInput(len(events), arr, ctypes.sizeof(_INPUT))
+            pos += 1
             if sent != len(events):
                 return "paste_unconfirmed" if (emitted or sent > 0) else False
             emitted += 1
@@ -441,7 +451,9 @@ def wait_pending_restores(timeout=2.5, consume_failures=False):
 
 def paste(text, should_continue=None, on_restore_failed=None):
     global _SYNTHETIC_CTRL_DEPTH
-    if should_continue is not None and not should_continue():
+    is_cancelled_fn = getattr(should_continue, "_is_cancelled", None)
+    input_lock = getattr(should_continue, "_input_lock", None)
+    if (should_continue is not None and not should_continue()) or (is_cancelled_fn is not None and is_cancelled_fn()):
         return False
     owner_token = os.urandom(16)
     pending = paste.__dict__.setdefault("_pending_restores", set())
@@ -591,6 +603,8 @@ def paste(text, should_continue=None, on_restore_failed=None):
         try:
             _open_clipboard()
         except Exception:
+            if is_cancelled_fn is not None and is_cancelled_fn():
+                return False
             if _clipboard_has_image_available():
                 return "clipboard_image"
             return _send_unicode_text(text, should_continue=should_continue)
@@ -599,9 +613,12 @@ def paste(text, should_continue=None, on_restore_failed=None):
         restore_reason = "locked"
         has_image = False
         use_unicode_fallback = False
+        aborted_cancelled = False
         rollback_marked = False
         try:
-            if _open_clipboard_has_image():
+            if is_cancelled_fn is not None and is_cancelled_fn():
+                aborted_cancelled = True
+            elif _open_clipboard_has_image():
                 has_image = True
             else:
                 with pending_lock:
@@ -628,7 +645,9 @@ def paste(text, should_continue=None, on_restore_failed=None):
                             break
                         saved.append((fmt, data))
                         fmt = win32clipboard.EnumClipboardFormats(fmt)
-                    if not use_unicode_fallback:
+                    if is_cancelled_fn is not None and is_cancelled_fn():
+                        aborted_cancelled = True
+                    elif not use_unicode_fallback:
                         setup_seq = win32clipboard.GetClipboardSequenceNumber()
                         win32clipboard.EmptyClipboard()
                         try:
@@ -670,6 +689,8 @@ def paste(text, should_continue=None, on_restore_failed=None):
                 else:
                     partial_ours = None
                     ownership_unverified = True
+        if aborted_cancelled:
+            return False
         if has_image:
             return "clipboard_image"
         if use_unicode_fallback:
@@ -684,7 +705,7 @@ def paste(text, should_continue=None, on_restore_failed=None):
         aborted_competing = False
         try:
             with _SEND_INPUT_LOCK:
-                if should_continue is not None and not should_continue():
+                if (should_continue is not None and not should_continue()) or (is_cancelled_fn is not None and is_cancelled_fn()):
                     pass
                 else:
                     try:
@@ -699,7 +720,7 @@ def paste(text, should_continue=None, on_restore_failed=None):
                     if not still_ours:
                         log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
                         aborted_competing = True
-                    elif should_continue is not None and not should_continue():
+                    elif (should_continue is not None and not should_continue()) or (is_cancelled_fn is not None and is_cancelled_fn()):
                         pass
                     elif win32clipboard.GetClipboardSequenceNumber() != ours:
                         log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
@@ -711,13 +732,23 @@ def paste(text, should_continue=None, on_restore_failed=None):
                             try:
                                 if should_continue is not None and not should_continue():
                                     pass
-                                elif win32clipboard.GetClipboardSequenceNumber() != ours:
-                                    log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
-                                    aborted_competing = True
                                 else:
-                                    attempted = True
-                                    kb.tap("v")
-                                    sent = True
+                                    def _commit_paste():
+                                        nonlocal attempted, sent, aborted_competing
+                                        if is_cancelled_fn is not None and is_cancelled_fn():
+                                            return
+                                        if win32clipboard.GetClipboardSequenceNumber() != ours:
+                                            log.warning("paste aborted before sending Ctrl+V: clipboard changed externally")
+                                            aborted_competing = True
+                                            return
+                                        attempted = True
+                                        kb.tap("v")
+                                        sent = True
+                                    if input_lock is not None:
+                                        with input_lock:
+                                            _commit_paste()
+                                    else:
+                                        _commit_paste()
                             finally:
                                 _SYNTHETIC_CTRL_DEPTH -= 1
             if sent:
@@ -2292,14 +2323,23 @@ class VoiceTool:
 
     def _show_card_entry(self, entry):
         if getattr(self._card, "__func__", None) is VoiceTool._card:
-            self._card(
-                entry["title"],
-                entry["body"],
-                seconds=entry["seconds"],
-                buttons=entry["buttons"],
-                on_expire=lambda tok=entry["token"]: self._release_card_token(tok),
-                token=entry["token"],
-            )
+            if self.with_ui:
+                def _render_if_top():
+                    if self.card is None:
+                        return
+                    with self._card_lock:
+                        cards = self.__dict__.get("_tracked_cards", [])
+                        if self._quitting or not cards or cards[-1]["token"] != entry["token"]:
+                            return
+                    self.card.show(
+                        entry["title"],
+                        entry["body"],
+                        buttons=entry["buttons"],
+                        seconds=entry["seconds"],
+                        on_expire=lambda tok=entry["token"]: self._release_card_token(tok),
+                        token=entry["token"],
+                    )
+                self.ui.put(_render_if_top)
         else:
             self._card(entry["title"], entry["body"], seconds=entry["seconds"], buttons=entry["buttons"])
 
@@ -2358,9 +2398,22 @@ class VoiceTool:
                 wrapped.append((label, action))
         return wrapped
 
-    def _show_tracked_card(self, token, title, body, buttons=None, seconds=60, preserve_other_copy=False, recovery_text=None, cancel_fn=None):
+    def _show_tracked_card(self, token, title, body, buttons=None, seconds=60, preserve_other_copy=False, recovery_text=None, cancel_fn=None, cancel_check=None, replace_token=None):
         with self._card_lock:
+            if self._quitting or (cancel_check is not None and cancel_check()):
+                return False
             cards = self.__dict__.setdefault("_tracked_cards", [])
+            if replace_token is not None:
+                for old in cards:
+                    if old["token"] == replace_token and old.get("cancel") is not None:
+                        try:
+                            old["cancel"]()
+                        except Exception:
+                            pass
+                self._clear_pending_recovery(replace_token)
+                cards[:] = [c for c in cards if c["token"] != replace_token]
+                if getattr(self, "_active_copy_token", None) == replace_token:
+                    self._active_copy_token = cards[-1]["token"] if cards else None
             active = getattr(self, "_active_copy_token", None)
             other_active = active not in (None, token) or any(c["token"] != token for c in cards)
             has_recovery = any(label in ("Copy", "Replace clipboard", "Retry") for label, _ in (buttons or ()))
@@ -2417,16 +2470,19 @@ class VoiceTool:
         shown_text = text if copy_text is None else copy_text
         card_title = title or IMAGE_CLIPBOARD_TITLE
         card_body = f"{IMAGE_CLIPBOARD_BODY} {extra_note}".strip() if extra_note else IMAGE_CLIPBOARD_BODY
-        retry_lock = threading.Lock()
+        retry_lock = threading.RLock()
         retry_state = {"active": False, "cancelled": False, "replacing": False}
 
         def _is_retry_cancelled():
             with retry_lock:
                 return retry_state["cancelled"] or retry_state["replacing"]
 
+        _is_retry_cancelled._input_lock = retry_lock
+
         def _cancel_retry():
-            with retry_lock:
-                retry_state["cancelled"] = True
+            with self._card_lock:
+                with retry_lock:
+                    retry_state["cancelled"] = True
 
         def _execute_retry():
             succeeded = False
@@ -2440,31 +2496,22 @@ class VoiceTool:
                     text, target, what, replacing=replacing, kept=kept, dest=dest, copy_text=copy_text,
                     show_card=True, history_unsaved=history_unsaved, card_token=retry_token,
                     on_retry_typed=on_retry_typed, _from_image_retry=True, cancel_check=_is_retry_cancelled,
+                    replace_token=token,
                 )
                 if ok_retry:
                     succeeded = True
-                    with retry_lock:
-                        retry_state["cancelled"] = True
+                    _cancel_retry()
                     self._release_card_token(token)
                     if on_retry_typed is not None:
                         on_retry_typed(retry_token)
                     return True
-                if not _is_retry_cancelled():
-                    with self._card_lock:
-                        replaced_by_card = (
-                            retry_token in self._pending_recovery
-                            or any(c["token"] == retry_token for c in self.__dict__.get("_tracked_cards", []))
-                        )
-                    if replaced_by_card:
-                        with retry_lock:
-                            retry_state["cancelled"] = True
-                        self._drop_tracked_token(token)
                 return False
             finally:
-                with retry_lock:
-                    if succeeded:
-                        retry_state["cancelled"] = True
-                    retry_state["active"] = False
+                with self._card_lock:
+                    with retry_lock:
+                        if succeeded:
+                            retry_state["cancelled"] = True
+                        retry_state["active"] = False
 
         def _retry():
             with retry_lock:
@@ -2485,18 +2532,20 @@ class VoiceTool:
             return _execute_retry()
 
         def _replace_clipboard():
-            with retry_lock:
-                if retry_state["cancelled"] or retry_state["replacing"]:
-                    return False
-                retry_state["replacing"] = True
+            with self._card_lock:
+                with retry_lock:
+                    if retry_state["cancelled"] or retry_state["replacing"]:
+                        return False
+                    retry_state["replacing"] = True
             res = False
             try:
                 res = set_clipboard_text(shown_text, allow_replace_image=True)
             finally:
-                with retry_lock:
-                    if res is not False:
-                        retry_state["cancelled"] = True
-                    retry_state["replacing"] = False
+                with self._card_lock:
+                    with retry_lock:
+                        if res is not False:
+                            retry_state["cancelled"] = True
+                        retry_state["replacing"] = False
             return res
 
         def _close_card():
@@ -2581,9 +2630,14 @@ class VoiceTool:
         )
         return ok
 
-    def _deliver_now_result(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, show_card=True, history_unsaved=False, card_token=None, on_retry_typed=None, _from_image_retry=False, cancel_check=None):
+    def _deliver_now_result(self, text, target, what, replacing=None, kept="It's saved in History, or copy it here.", dest=None, copy_text=None, show_card=True, history_unsaved=False, card_token=None, on_retry_typed=None, _from_image_retry=False, cancel_check=None, replace_token=None):
 
-        if cancel_check is not None and cancel_check():
+        input_lock = getattr(cancel_check, "_input_lock", None)
+
+        def _cancelled():
+            return self._quitting or (cancel_check is not None and cancel_check())
+
+        if _cancelled():
             return False, None
         shown_text = text if copy_text is None else copy_text
         token = card_token or self._next_card_token()
@@ -2592,7 +2646,7 @@ class VoiceTool:
         if problem is None and replacing:
 
             problem = self._delivery_problem(target, self._front_window() or {}, what, replacing, recopy=False, dest=dest)
-        if cancel_check is not None and cancel_check():
+        if _cancelled():
             return False, None
         if problem:
             if show_card:
@@ -2603,9 +2657,11 @@ class VoiceTool:
                     seconds=recovery_seconds,
                     buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
                     recovery_text=shown_text,
+                    cancel_check=cancel_check,
+                    replace_token=replace_token,
                 )
             return False, (problem[0], problem[1].rstrip())
-        if self._quitting or (cancel_check is not None and cancel_check()):
+        if _cancelled():
             log.info("%s not typed: Chirpy is closing", what)
             return False, None
 
@@ -2613,11 +2669,18 @@ class VoiceTool:
         baseline = replacing or dest
 
         def _can_paste():
-            if self._quitting or self._triggers_or_modifiers_held() or (cancel_check is not None and cancel_check()):
+            if _cancelled() or self._triggers_or_modifiers_held():
                 return False
-            p = self._delivery_problem(target, self._front_window() or {}, what, replacing, recopy=False, dest=dest)
+            front = self._front_window() or {}
+            if _cancelled() or self._triggers_or_modifiers_held():
+                return False
+            p = self._delivery_problem(target, front, what, replacing, recopy=False, dest=dest)
+            if _cancelled() or self._triggers_or_modifiers_held():
+                return False
             if p is not None:
                 abort_problem[0] = p
+                return False
+            if _cancelled() or self._triggers_or_modifiers_held():
                 return False
             return True
 
@@ -2650,9 +2713,11 @@ class VoiceTool:
         last_seen_win_k = [0]
 
         def _can_continue_typing(so_far=""):
-            if self._quitting or self._triggers_or_modifiers_held() or (cancel_check is not None and cancel_check()):
+            if _cancelled() or self._triggers_or_modifiers_held():
                 return False
             now = self._front_window() or {}
+            if _cancelled() or self._triggers_or_modifiers_held():
+                return False
             here = now.get("hwnd")
             if not target or not here or here != target:
                 return False
@@ -2712,10 +2777,16 @@ class VoiceTool:
                         if matched_k is None:
                             return False
                         last_seen_win_k[0] = max(last_seen_win_k[0], matched_k)
+            if _cancelled() or self._triggers_or_modifiers_held():
+                return False
             return True
 
         _can_continue_typing._accepts_so_far = True
+        _can_continue_typing._is_cancelled = _cancelled
+        _can_continue_typing._input_lock = input_lock
         _can_paste._after_start = _can_continue_typing
+        _can_paste._is_cancelled = _cancelled
+        _can_paste._input_lock = input_lock
 
         delivery_state = {
             "done": False,
@@ -2734,7 +2805,15 @@ class VoiceTool:
                 done_now = delivery_state["done"]
                 typed_now = delivery_state["typed"]
                 body_now = delivery_state["card_body"] or f"Your {what} couldn't be typed cleanly in place right now."
-            if self._quitting or not done_now or (not typed_now and cancel_check is not None and cancel_check()):
+            if self._quitting or not done_now:
+                return
+            if not typed_now and cancel_check is not None and cancel_check():
+                self._card(
+                    "Clipboard wasn't restored",
+                    "Windows couldn't put your earlier clipboard back.",
+                    seconds=60,
+                    buttons=[("Close", lambda: None)],
+                )
                 return
             if typed_now:
                 if history_unsaved:
@@ -2768,7 +2847,7 @@ class VoiceTool:
                 )
 
         with self._delivery_lock:
-            if cancel_check is not None and cancel_check():
+            if _cancelled():
                 return False, None
             self._begin_pasting()
             with self._card_lock:
@@ -2782,8 +2861,14 @@ class VoiceTool:
                     ok = paste(text, should_continue=_can_paste)
                 else:
                     if _can_paste():
-                        paste(text)
-                        ok = True
+                        if input_lock is not None:
+                            with input_lock:
+                                if not _cancelled():
+                                    paste(text)
+                                    ok = True
+                        elif not _cancelled():
+                            paste(text)
+                            ok = True
             except Exception:
                 log.exception("%s paste failed", what)
                 ok = False
@@ -2826,6 +2911,16 @@ class VoiceTool:
                     )
                 return False, (IMAGE_CLIPBOARD_TITLE, IMAGE_CLIPBOARD_BODY)
             if cancel_check is not None and cancel_check():
+                with self._card_lock:
+                    delivery_state["done"] = True
+                    restore_failed_now = delivery_state["restore_failed"]
+                if restore_failed_now and not self._quitting:
+                    self._card(
+                        "Clipboard wasn't restored",
+                        "Windows couldn't put your earlier clipboard back.",
+                        seconds=60,
+                        buttons=[("Close", lambda: None)],
+                    )
                 return False, None
             if ok == "paste_partial":
                 title = "Cleaned text ready"
@@ -2855,6 +2950,8 @@ class VoiceTool:
                     seconds=recovery_seconds,
                     buttons=[("Copy", lambda txt=shown_text: set_clipboard_text(txt)), ("Close", lambda: None)],
                     recovery_text=shown_text,
+                    cancel_check=cancel_check,
+                    replace_token=replace_token,
                 )
             return False, (title, body)
 

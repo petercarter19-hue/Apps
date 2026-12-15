@@ -60,8 +60,9 @@ you usually say a similar word, it can type your usual word instead. A pair norm
 Clear history removes the History and its counts. Fixes you taught Chirpy stay in Words & fixes, where you can forget them.
 To stop saving History and learning or applying usual words, set "keep_history": false in config.json. Turning History off leaves
 existing History and counts on this PC until you choose Clear history. Adjust "usual_words_after" to change the learning threshold.
-To type what you said, Chirpy puts the text on the Windows clipboard for about a second, then tries to put back what you had
-copied. Some things you copy, such as pictures, may not come back.
+If your clipboard has an image, Chirpy pauses automatic typing, keeps your image intact, and lets you retry or replace
+the clipboard with your words. For other copied items, Chirpy types without touching the clipboard when possible or puts the
+text on the Windows clipboard briefly and then tries to put back what you had copied; some things you copy may not come back.
 Chirpy asks Windows to keep that text out of clipboard history and clipboard sync, but that request doesn't always work. When
 it doesn't, Windows may keep your dictated text in clipboard history, or send it to your other devices through your Microsoft
 account if you have turned on clipboard sync across your devices, depending on your clipboard settings (Windows Settings >
