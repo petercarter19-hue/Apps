@@ -401,36 +401,58 @@ function Get-OwnedChirpyProcesses([string]$baseDir) {
 try {
     $matched = @(Get-OwnedChirpyProcesses $dir)
     if ($matched.Count) {
+        $evSignaled = $false
         try {
             $sha = [Security.Cryptography.SHA256]::Create()
             try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($dir.ToLowerInvariant()))) -replace '-', '').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }
             $ev = $null
             if ([Threading.EventWaitHandle]::TryOpenExisting(('Local\Chirpy-Stop-' + $hex), [ref]$ev)) {
-                try { [void]$ev.Set() } finally { $ev.Dispose() }
+                try { if ($ev.Set()) { $evSignaled = $true } } finally { $ev.Dispose() }
             }
         } catch { }
-        foreach ($p in $matched) {
-            try {
-                $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-                if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
-            } catch { }
+        $closedSent = $false
+        if (-not $evSignaled) {
+            foreach ($p in $matched) {
+                try {
+                    $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+                    if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+                } catch { }
+            }
+            $closedSent = $true
         }
-        for ($i = 0; $i -lt 30; $i++) {
+        $exitedCleanly = $false
+        for ($i = 0; $i -lt 80; $i++) {
             $cur = @(Get-OwnedChirpyProcesses $dir)
             $alive = @($matched | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
-            if (-not $alive.Count) { break }
+            if (-not $alive.Count) { $exitedCleanly = $true; break }
+            if ((-not $closedSent) -and ($i -ge 10)) {
+                foreach ($p in $alive) {
+                    try {
+                        $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+                        if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+                    } catch { }
+                }
+                $closedSent = $true
+            }
             Start-Sleep -Milliseconds 150
         }
-        foreach ($m in $matched) {
-            $c = @(Get-OwnedChirpyProcesses $dir) | Where-Object {
-                $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
-                $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
-            } | Select-Object -First 1
-            if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+        $forced = $false
+        if (-not $exitedCleanly) {
+            foreach ($m in $matched) {
+                $c = @(Get-OwnedChirpyProcesses $dir) | Where-Object {
+                    $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
+                    $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
+                } | Select-Object -First 1
+                if ($c) {
+                    $forced = $true
+                    Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Start-Sleep -Milliseconds 300
         }
-        Start-Sleep -Milliseconds 300
         $rem = @(Get-OwnedChirpyProcesses $dir)
         $stuck = @($matched | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
+        if ($forced -and (-not $stuck.Count)) { Write-Host 'Chirpy did not exit cleanly before forced stop.' }
         if ($stuck.Count) { Add-Failure 'running Chirpy process' }
     }
 } catch {

@@ -6097,5 +6097,247 @@ def test_rc12_4_atomic_retry_card_replacement_and_restore_warning(monkeypatch, i
     assert tool._pending_recovery == {} and tool._tracked_cards == []
 
 
+# ==============================================================================
+# Shutdown & Stop Script Priority / Bounded Cleanup Regressions (22B fix)
+# ==============================================================================
+
+def test_rc12_5_shutdown_wm_close_concurrent_stop_and_worker_cleanup(monkeypatch, isolated_env):
+    """Closing window / mainloop exit before UI tick must still run idempotent _quit(), clean tray/hooks, and wake workers."""
+    import win32gui
+
+    protocols = {}
+    loop_destroyed = []
+    icon_stops = []
+    listener_stops = []
+    mouse_stops = []
+    card_closes = []
+    app_closes = []
+    log_msgs = []
+
+    class FakeRoot:
+        def __init__(self):
+            self._alive = True
+        def overrideredirect(self, v): pass
+        def attributes(self, *a): pass
+        def geometry(self, g): pass
+        def update(self): pass
+        def winfo_id(self): return 123
+        def winfo_screenwidth(self): return 1920
+        def winfo_screenheight(self): return 1080
+        def after(self, ms, fn): pass
+        def protocol(self, name, fn):
+            protocols[name] = fn
+        def mainloop(self):
+            # Simulate WM_CLOSE destroying Tk root BEFORE ui queue drains _quit (race seen in 22B)
+            self._alive = False
+            loop_destroyed.append("exited_before_ui_tick")
+        def destroy(self):
+            if not self._alive:
+                raise vt.tk.TclError("application has been destroyed")
+            self._alive = False
+
+    monkeypatch.setattr(vt, "tk", SimpleNamespace(Tk=FakeRoot, TclError=RuntimeError))
+    monkeypatch.setattr(vt.mic_light, "MicWindow", lambda: SimpleNamespace(hwnd=456, visible=False, paint=lambda *a, **k: None, hide=lambda: None, destroy=lambda: None))
+    monkeypatch.setattr(vt, "make_click_through", lambda r: None)
+    monkeypatch.setattr(vt, "ResultCard", lambda r: SimpleNamespace(close=lambda: card_closes.append("closed")))
+    monkeypatch.setattr(vt, "other_dictation_apps", lambda: None)
+    monkeypatch.setattr(win32gui, "GetForegroundWindow", lambda: 10)
+    monkeypatch.setattr(win32gui, "SetForegroundWindow", lambda h: None)
+    monkeypatch.setattr(vt.log, "disabled", False)
+    monkeypatch.setattr(vt.log, "info", lambda msg, *a: log_msgs.append(msg % a if a else msg))
+
+    tool = vt.VoiceTool(recorder=FakeRecorder(), transcriber=lambda audio: "ok", with_ui=True)
+    tool.DAILY_CHECK_SECONDS = 0.05
+    tool.CLASH_CHECK_SECONDS = 0.05
+    tool.listener = SimpleNamespace(stop=lambda: listener_stops.append("stopped"), is_alive=lambda: True)
+    tool.mouse_hook = SimpleNamespace(stop=lambda: mouse_stops.append("stopped"))
+    tool.icon = SimpleNamespace(stop=lambda: icon_stops.append("stopped"))
+    tool.app_window = SimpleNamespace(close=lambda: (_ for _ in ()).throw(RuntimeError("ipc closed")) if False else app_closes.append("closed"))
+    tool._start_tray = lambda: None
+
+    # Also prove card_close raising does NOT skip icon.stop() or listener.stop() or light cleanup!
+    monkeypatch.setattr(vt, "ResultCard", lambda r: SimpleNamespace(close=lambda: (_ for _ in ()).throw(RuntimeError("card boom"))))
+
+    tool.run(hardware=True)
+    assert "WM_DELETE_WINDOW" in protocols, "Tk root must register WM_DELETE_WINDOW to route CloseMainWindow into _quit!"
+    assert "quit from the menu" in log_msgs, f"_quit() never ran when mainloop exited before ui tick! logs={log_msgs!r}"
+    assert tool._quitting is True
+    assert icon_stops == ["stopped"], "Tray icon stop must run so pystray non-daemon thread does not hang threading._shutdown!"
+    assert listener_stops == ["stopped"] and mouse_stops == ["stopped"]
+    if getattr(tool, "_worker_thread", None) is not None:
+        tool._worker_thread.join(timeout=1.0)
+        assert not tool._worker_thread.is_alive(), "Worker thread must wake and exit cleanly on shutdown!"
+    # Calling _quit() again from protocol or concurrent thread must be strictly idempotent:
+    protocols["WM_DELETE_WINDOW"]()
+    tool._quit()
+    assert log_msgs.count("quit from the menu") == 1
+    assert icon_stops == ["stopped"]
+
+
+def test_rc12_6_stop_scripts_give_stop_event_priority_allow_8s_plus_and_fail_on_forced_stop(tmp_path):
+    """Exercise actual PowerShell stop blocks in Stop Chirpy.cmd, chirpy.iss, setup.ps1, and uninstall.ps1."""
+    install_dir = tmp_path / "Chirpy"
+    py_dir = install_dir / "python"
+    py_dir.mkdir(parents=True)
+    pyw = str(py_dir / "pythonw.exe")
+    vt_py = str(install_dir / "voicetool.py")
+    (py_dir / "pythonw.exe").write_bytes(b"exe")
+    (install_dir / "voicetool.py").write_text("", encoding="utf-8")
+
+    # Compute exact Local\Chirpy-Stop-<hex> matching smoketest / build
+    norm = str(install_dir.resolve()).rstrip("\\/").lower().encode("utf-8")
+    ev_name = "Local\\Chirpy-Stop-" + hashlib.sha256(norm).hexdigest()[:16]
+
+    def _extract_full_stop_block(file_name):
+        if file_name == "Stop Chirpy.cmd":
+            text = (APP_DIR / "Stop Chirpy.cmd").read_text(encoding="utf-8")
+            m = re.search(r'-Command\s+"(.+?)"\s*\r?\nif errorlevel', text, re.DOTALL)
+            assert m
+            return m.group(1).replace('""', '"')
+        if file_name == "chirpy.iss":
+            text = ISS_PATH.read_text(encoding="utf-8")
+            m = re.search(r"'-NoProfile -Command \"(.+?)\"'\s*,", text, re.DOTALL)
+            assert m
+            return m.group(1).replace("''", "'").replace('""', '"')
+        if file_name == "setup.ps1":
+            text = (INSTALLER_DIR / "setup.ps1").read_text(encoding="utf-8")
+            start = text.index("function Get-OwnedChirpy(")
+            end = text.index("Say \"Installing Chirpy", start)
+            return "$InstallDir = $here\n$stopDirs = @($here)\nfunction Refuse($m) { throw $m }\nfunction Say($m) { }\n" + text[start:end]
+        if file_name == "uninstall.ps1":
+            text = UNINSTALL_PS1_PATH.read_text(encoding="utf-8")
+            start = text.index("function Get-OwnedChirpyProcesses")
+            end = text.index("$link = Join-Path", start)
+            return "$dir = $here\n$failed = New-Object System.Collections.Generic.List[string]\nfunction Add-Failure($x) { $script:failed.Add($x); throw ('ADD_FAILURE:' + $x) }\n" + text[start:end]
+        raise ValueError(file_name)
+
+    def _run_stop_scenario(file_name, *, exit_after_poll=None, exit_on_close=False, fail_cim=False, use_event=True):
+        ps_body = _extract_full_stop_block(file_name)
+        state_file = tmp_path / f"state_{file_name.replace(' ', '_')}_{exit_after_poll}_{exit_on_close}_{fail_cim}.json"
+        driver = tmp_path / f"drv_{file_name.replace(' ', '_')}_{exit_after_poll}_{exit_on_close}_{fail_cim}.ps1"
+        driver.write_text(
+            f"""
+$ErrorActionPreference = 'Stop'
+$env:CHIRPY_FOLDER = '{str(install_dir).replace("'", "''")}'
+$here = [IO.Path]::GetFullPath($env:CHIRPY_FOLDER.TrimEnd('\\'))
+$global:StopTrace = [ordered]@{{
+    polls = 0
+    ev_seen_set = $false
+    close_calls = 0
+    close_at_poll = @()
+    forced_pids = @()
+    other_pids = @()
+    alive = $true
+    err = ''
+}}
+$evName = '{ev_name}'
+$createdNew = $false
+$stopEv = if ({'$true' if use_event else '$false'}) {{
+    New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::ManualReset, $evName, [ref]$createdNew)
+}} else {{ $null }}
+$exitPoll = {('' + str(exit_after_poll)) if exit_after_poll is not None else '999999'}
+$exitOnClose = {'$true' if exit_on_close else '$false'}
+$failCim = {'$true' if fail_cim else '$false'}
+
+function Get-CimInstance {{
+    param($ClassName)
+    if ($failCim) {{ throw 'WMI unavailable' }}
+    if ($stopEv -and $stopEv.WaitOne(0)) {{ $global:StopTrace.ev_seen_set = $true }}
+    $global:StopTrace.polls++
+    if ($global:StopTrace.ev_seen_set -and ($global:StopTrace.polls -ge $exitPoll)) {{
+        $global:StopTrace.alive = $false
+    }}
+    $rows = New-Object System.Collections.ArrayList
+    if ($global:StopTrace.alive) {{
+        [void]$rows.Add([PSCustomObject]@{{
+            Name = 'pythonw.exe'; ProcessId = 41111; CreationDate = '20261215170000'
+            ExecutablePath = '{pyw.replace("'", "''")}'
+            CommandLine = '"{pyw.replace("'", "''")}" -s -E "{vt_py.replace("'", "''")}"'
+        }})
+    }}
+    [void]$rows.Add([PSCustomObject]@{{
+        Name = 'python.exe'; ProcessId = 99999; CreationDate = '20261215170001'
+        ExecutablePath = '{str(py_dir / "python.exe").replace("'", "''")}'
+        CommandLine = '"{str(py_dir / "python.exe").replace("'", "''")}" "C:\\unrelated\\tool.py"'
+    }})
+    return @($rows)
+}}
+function Get-Process {{
+    param($Id, $ErrorAction)
+    if ($Id -ne 41111) {{
+        $global:StopTrace.other_pids += $Id
+        return $null
+    }}
+    $obj = [PSCustomObject]@{{ MainWindowHandle = [IntPtr]12345 }}
+    Add-Member -InputObject $obj -MemberType ScriptMethod -Name CloseMainWindow -Value {{
+        $global:StopTrace.close_calls++
+        $global:StopTrace.close_at_poll += $global:StopTrace.polls
+        if ($exitOnClose) {{ $global:StopTrace.alive = $false }}
+        return $true
+    }}
+    return $obj
+}}
+function Stop-Process {{
+    param($Id, [switch]$Force, $ErrorAction)
+    $global:StopTrace.forced_pids += $Id
+    if ($Id -eq 41111) {{ $global:StopTrace.alive = $false }}
+}}
+function Start-Sleep {{ param([int]$Seconds = 0, [int]$Milliseconds = 0) }}
+
+$code = 0
+try {{
+    & {{ {ps_body} }}
+    if ($LASTEXITCODE) {{ $code = $LASTEXITCODE }}
+}} catch {{
+    $global:StopTrace.err = $_.Exception.Message
+    $code = 1
+}} finally {{
+    if ($stopEv) {{ $stopEv.Dispose() }}
+    $global:StopTrace | ConvertTo-Json -Compress | Set-Content -LiteralPath '{str(state_file).replace("'", "''")}' -Encoding UTF8
+}}
+exit $code
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver)],
+            capture_output=True, text=True,
+        )
+        return proc.returncode, json.loads(state_file.read_text(encoding="utf-8-sig")), proc.stdout + proc.stderr
+
+    for target_file in ("Stop Chirpy.cmd", "chirpy.iss", "setup.ps1", "uninstall.ps1"):
+        # Case A: Delayed clean exit (60 polls ~ 9s, past old 4.5s timeout covering two 4s waits + teardown) -> MUST NOT force kill!
+        rc_a, st_a, out_a = _run_stop_scenario(target_file, exit_after_poll=60, exit_on_close=False, use_event=True)
+        assert rc_a == 0, f"{target_file} failed delayed clean exit (~9s): rc={rc_a} trace={st_a} out={out_a}"
+        assert st_a["ev_seen_set"] is True
+        assert st_a["forced_pids"] == [], f"{target_file} prematurely force-killed before two 4s waits finished: {st_a}"
+        assert st_a["other_pids"] == []
+
+        # Case B: Stop event exits quickly (within 4 polls < 1.5s) -> CloseMainWindow MUST NOT fire concurrently!
+        rc_b, st_b, out_b = _run_stop_scenario(target_file, exit_after_poll=4, exit_on_close=False, use_event=True)
+        assert rc_b == 0, f"{target_file}: {out_b}"
+        assert st_b["close_calls"] == 0, f"{target_file} sent CloseMainWindow concurrently with stop event: {st_b}"
+        assert st_b["forced_pids"] == []
+
+        # Case B2: Stop event ignored -> CloseMainWindow waits for priority grace (>=10 polls) and then cleanly exits 0:
+        rc_b2, st_b2, out_b2 = _run_stop_scenario(target_file, exit_after_poll=None, exit_on_close=True, use_event=True)
+        assert rc_b2 == 0, f"{target_file}: {out_b2}"
+        assert st_b2["close_calls"] >= 1 and min(st_b2["close_at_poll"]) >= 10, f"{target_file} closed window too early: {st_b2}"
+        assert st_b2["forced_pids"] == []
+
+        # Case C: Truly wedged process -> forces ONLY owned PID 41111 (never 99999) and reports forced fallback as unclean:
+        rc_c, st_c, out_c = _run_stop_scenario(target_file, exit_after_poll=None, exit_on_close=False, use_event=True)
+        assert st_c["forced_pids"] == [41111], f"{target_file} must force ONLY matching Chirpy PID: {st_c}"
+        if target_file in ("Stop Chirpy.cmd", "chirpy.iss", "setup.ps1"):
+            assert rc_c != 0, f"{target_file} reported exit 0 despite forced fallback kill!"
+        else:
+            assert "did not exit cleanly" in out_c.lower() or rc_c != 0
+
+        # Case D: Uncertain identity (WMI query error) fails safe with non-zero / Add-Failure and zero kills:
+        rc_d, st_d, _ = _run_stop_scenario(target_file, fail_cim=True, use_event=False)
+        assert rc_d != 0 and st_d["forced_pids"] == []
+
+
+
 
 

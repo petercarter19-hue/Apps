@@ -1272,6 +1272,14 @@ class VoiceTool:
         self._active_copy_token = None
         self._pending_recovery = {}
         self._tracked_cards = []
+        self._quit_lock = threading.RLock()
+        self._quit_started = False
+        self._quit_done = False
+        self._quit_thread_id = None
+        self._quit_done_ev = threading.Event()
+        self._stop_ev = threading.Event()
+        self._worker_thread = None
+        self._watch_threads = []
 
     def _filter(self, msg, data):
         try:
@@ -1335,18 +1343,26 @@ class VoiceTool:
         import win32gui
         previous = win32gui.GetForegroundWindow()
         root = tk.Tk()
+        root.protocol("WM_DELETE_WINDOW", self._quit)
 
         root.report_callback_exception = lambda kind, value, tb: log.error(
             "window callback failed", exc_info=(kind, value, tb))
         self.light = Light(root, previous)
         self.card = ResultCard(root)
-        threading.Thread(target=self._worker, daemon=True).start()
+        self._worker_thread = threading.Thread(target=self._worker, daemon=True, name="worker")
+        self._worker_thread.start()
+        self._watch_threads = []
         if hardware:
             self._install_hook()
-            threading.Thread(target=self._watch_keys, daemon=True, name="key watchdog").start()
-            threading.Thread(target=self._watch_daily, daemon=True, name="daily watch").start()
+            for target_fn, tname in (
+                (self._watch_keys, "key watchdog"),
+                (self._watch_daily, "daily watch"),
+                (self._watch_clash, "key clash watch"),
+            ):
+                th = threading.Thread(target=target_fn, daemon=True, name=tname)
+                th.start()
+                self._watch_threads.append(th)
             self.clash_probe = other_dictation_apps
-            threading.Thread(target=self._watch_clash, daemon=True, name="key clash watch").start()
             log.info("ready: hold %s to talk; double-tap to lock on, tap again to stop", light_keys.resolve(CONFIG)[0])
             beep((880, 60), (1320, 60))
             if light_start:
@@ -1354,7 +1370,10 @@ class VoiceTool:
         if hardware:
             self._start_tray()
         root.after(30, self._tick)
-        root.mainloop()
+        try:
+            root.mainloop()
+        finally:
+            self._quit()
 
     def _install_hook(self):
 
@@ -1385,14 +1404,22 @@ class VoiceTool:
                 log.exception("could not stop the old keyboard hook")
 
     def _watch_keys(self):
-
-        while True:
-            time.sleep(WATCH_EVERY_SECONDS)
+        stop_ev = getattr(self, "_stop_ev", None)
+        while not self._quitting:
+            if stop_ev is not None:
+                stop_ev.wait(WATCH_EVERY_SECONDS)
+            else:
+                time.sleep(WATCH_EVERY_SECONDS)
+            if self._quitting:
+                return
             try:
                 self._check_keys(time.monotonic(), lambda vk: bool(win32api.GetAsyncKeyState(vk) & 0x8000))
             except Exception:
                 log.exception("keyboard watchdog check failed")
-                time.sleep(5)
+                if stop_ev is not None:
+                    stop_ev.wait(5)
+                else:
+                    time.sleep(5)
 
     def _check_keys(self, now, key_is_down):
 
@@ -1547,42 +1574,94 @@ class VoiceTool:
         self._refresh_icon()
 
     def _quit(self):
-        log.info("quit from the menu")
-        self._quitting = True
-        for _ in range(200):
-            if not self._pasting:
-                break
-            time.sleep(0.02)
-        if not wait_pending_restores(timeout=4.0, consume_failures=True):
-            log.warning("clipboard restoration failed or was still pending when Chirpy quit")
-            if not getattr(self, "_quit_restore_warned", False):
-                self._quit_restore_warned = True
+        quit_lock = getattr(self, "_quit_lock", None)
+        done_ev = getattr(self, "_quit_done_ev", None)
+        if quit_lock is not None:
+            if not quit_lock.acquire(blocking=False):
+                if getattr(self, "_quit_thread_id", None) == threading.get_ident():
+                    return
+                if done_ev is not None:
+                    done_ev.wait(timeout=10.0)
+                return
+        else:
+            if getattr(self, "_quit_started", False):
+                return
+        try:
+            if getattr(self, "_quit_started", False):
+                return
+            self._quit_started = True
+            self._quit_thread_id = threading.get_ident()
+            log.info("quit from the menu")
+            self._quitting = True
+            stop_ev = getattr(self, "_stop_ev", None)
+            if stop_ev is not None:
+                stop_ev.set()
+            with self._card_lock:
+                cancels = [c.get("cancel") for c in self.__dict__.get("_tracked_cards", []) if c.get("cancel") is not None]
+                self.__dict__.setdefault("_tracked_cards", []).clear()
+                self._pending_recovery.clear()
+                self._active_copy_token = None
+            for cancel_fn in cancels:
                 try:
-                    notice("Chirpy could not put your earlier clipboard back before closing.")
+                    cancel_fn()
                 except Exception:
-                    log.exception("could not show the clipboard-restore warning on quit")
-        with self._card_lock:
-            cancels = [c.get("cancel") for c in self.__dict__.get("_tracked_cards", []) if c.get("cancel") is not None]
-            self.__dict__.setdefault("_tracked_cards", []).clear()
-            self._pending_recovery.clear()
-            self._active_copy_token = None
-        for cancel_fn in cancels:
+                    pass
+            if getattr(self, "active", None) is not None:
+                try:
+                    self._drop(self.active)
+                except Exception:
+                    log.exception("could not stop active recording during quit")
+            for _ in range(200):
+                if not self._pasting:
+                    break
+                time.sleep(0.02)
+            if not wait_pending_restores(timeout=4.0, consume_failures=True):
+                log.warning("clipboard restoration failed or was still pending when Chirpy quit")
+                if not getattr(self, "_quit_restore_warned", False):
+                    self._quit_restore_warned = True
+                    try:
+                        notice("Chirpy could not put your earlier clipboard back before closing.")
+                    except Exception:
+                        log.exception("could not show the clipboard-restore warning on quit")
             try:
-                cancel_fn()
+                self.jobs.put_nowait(None)
             except Exception:
                 pass
-        try:
-            if self.card is not None:
-                self.card.close()
-            if self.listener is not None:
-                self.listener.stop()
-            if self.app_window is not None:
-                self.app_window.close()
-            if self.icon is not None:
-                self.icon.stop()
+            for th, t_lim in (
+                (getattr(self, "_worker_thread", None), 1.5),
+                (getattr(self, "_retry_thread", None), 1.5),
+            ) + tuple((w, 0.5) for w in getattr(self, "_watch_threads", ())):
+                if th is not None and getattr(th, "is_alive", lambda: False)() and th is not threading.current_thread():
+                    try:
+                        th.join(timeout=t_lim)
+                    except Exception:
+                        pass
+            for name, fn in (
+                ("card", lambda: self.card.close() if self.card is not None else None),
+                ("mouse_hook", lambda: (self.mouse_hook.stop(), self.mouse_hook.join(timeout=1.0) if hasattr(self.mouse_hook, "join") else None) if self.mouse_hook is not None else None),
+                ("listener", lambda: (self.listener.stop(), self.listener.join(timeout=1.0) if hasattr(self.listener, "join") else None) if self.listener is not None else None),
+                ("app_window", lambda: self.app_window.close() if self.app_window is not None else None),
+                ("icon", lambda: self.icon.stop() if self.icon is not None else None),
+            ):
+                try:
+                    fn()
+                except Exception:
+                    log.exception("cleanup step %s failed during quit", name)
+            if self.light is not None:
+                for attr in ("window", "root"):
+                    obj = getattr(self.light, attr, None)
+                    if obj is not None:
+                        try:
+                            obj.destroy()
+                        except Exception:
+                            pass
+            self._quit_done = True
+            if done_ev is not None:
+                done_ev.set()
         finally:
-            self.light.window.destroy()
-            self.light.root.destroy()
+            self._quit_thread_id = None
+            if quit_lock is not None:
+                quit_lock.release()
 
     def _light(self, state):
         if self.light is not None:
@@ -1810,7 +1889,7 @@ class VoiceTool:
             self._pasting_count = max(0, self._pasting_count - 1)
 
     def _watch_daily(self, check=None, every=None):
-
+        stop_ev = getattr(self, "_stop_ev", None)
         check = check or daily_running
         while not self._quitting:
             try:
@@ -1819,7 +1898,11 @@ class VoiceTool:
                     return
             except Exception:
                 log.exception("could not check for the everyday VoiceTool")
-            time.sleep(every or self.DAILY_CHECK_SECONDS)
+            wait_s = every or self.DAILY_CHECK_SECONDS
+            if stop_ev is not None:
+                stop_ev.wait(wait_s)
+            else:
+                time.sleep(wait_s)
 
     def _step_aside(self):
 
@@ -1860,13 +1943,17 @@ class VoiceTool:
             self._clash_say(self.clash.seen(light_keys.resolve(CONFIG)[0], probe()))
 
     def _watch_clash(self, every=None):
-
+        stop_ev = getattr(self, "_stop_ev", None)
         while not self._quitting:
             try:
                 self._clash_check()
             except Exception:
                 log.exception("could not check for another dictation app")
-            time.sleep(every or self.CLASH_CHECK_SECONDS)
+            wait_s = every or self.CLASH_CHECK_SECONDS
+            if stop_ev is not None:
+                stop_ev.wait(wait_s)
+            else:
+                time.sleep(wait_s)
 
     def _clash_missed(self, t):
 
@@ -2162,8 +2249,11 @@ class VoiceTool:
             self._light(None)
 
     def _worker(self):
-        while True:
-            t, audio = self.jobs.get()
+        while not self._quitting:
+            item = self.jobs.get()
+            if item is None or self._quitting:
+                return
+            t, audio = item
             try:
                 self._dictate(t, audio)
             except Exception:
@@ -3220,10 +3310,13 @@ def main():
 
     def wait_for_stop(stop_ev):
         win32event.WaitForSingleObject(stop_ev, win32event.INFINITE)
-        if tool is not None:
-            tool.ui.put(tool._quit)
-        else:
-            stop_requested.set()
+        stop_requested.set()
+        t_now = tool
+        if t_now is not None:
+            try:
+                t_now.ui.put(t_now._quit)
+            except Exception:
+                pass
 
     try:
 
@@ -3247,6 +3340,11 @@ def main():
         log.exception("VoiceTool stopped")
         raise
     finally:
+        if tool is not None and not getattr(tool, "_quit_started", True):
+            try:
+                tool._quit()
+            except Exception:
+                log.exception("shutdown cleanup failed")
         del mutex
 
 if __name__ == "__main__":

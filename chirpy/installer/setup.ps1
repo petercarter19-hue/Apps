@@ -311,8 +311,14 @@ function Get-OwnedChirpy([string[]]$dirs) {
         return $false
     })
 }
-$running = @(Get-OwnedChirpy $stopDirs)
+$running = @()
+try {
+    $running = @(Get-OwnedChirpy $stopDirs)
+} catch {
+    Refuse 'Could not verify whether Chirpy is running. Close Chirpy and run Setup again.'
+}
 if ($running.Count) {
+    $evSignaled = $false
     foreach ($d in $stopDirs) {
         try {
             $norm = [IO.Path]::GetFullPath($d).TrimEnd('\').ToLowerInvariant()
@@ -320,33 +326,53 @@ if ($running.Count) {
             try { $hex = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($norm))) -replace '-', '').ToLowerInvariant().Substring(0, 16) } finally { $sha.Dispose() }
             $ev = $null
             if ([Threading.EventWaitHandle]::TryOpenExisting(('Local\Chirpy-Stop-' + $hex), [ref]$ev)) {
-                try { [void]$ev.Set() } finally { $ev.Dispose() }
+                try { if ($ev.Set()) { $evSignaled = $true } } finally { $ev.Dispose() }
             }
         } catch { }
     }
-    foreach ($p in $running) {
-        try {
-            $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
-            if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
-        } catch { }
+    $closedSent = $false
+    if (-not $evSignaled) {
+        foreach ($p in $running) {
+            try {
+                $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+                if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+            } catch { }
+        }
+        $closedSent = $true
     }
-    for ($i = 0; $i -lt 30; $i++) {
+    $exitedCleanly = $false
+    for ($i = 0; $i -lt 80; $i++) {
         $cur = @(Get-OwnedChirpy $stopDirs)
         $alive = @($running | Where-Object { $m = $_; $cur | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
-        if (-not $alive.Count) { break }
+        if (-not $alive.Count) { $exitedCleanly = $true; break }
+        if ((-not $closedSent) -and ($i -ge 10)) {
+            foreach ($p in $alive) {
+                try {
+                    $po = Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue
+                    if ($po -and $po.MainWindowHandle -ne [IntPtr]::Zero) { [void]$po.CloseMainWindow() }
+                } catch { }
+            }
+            $closedSent = $true
+        }
         Start-Sleep -Milliseconds 150
     }
-    foreach ($m in $running) {
-        $c = @(Get-OwnedChirpy $stopDirs) | Where-Object {
-            $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
-            $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
-        } | Select-Object -First 1
-        if ($c) { Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue }
+    $forced = $false
+    if (-not $exitedCleanly) {
+        foreach ($m in $running) {
+            $c = @(Get-OwnedChirpy $stopDirs) | Where-Object {
+                $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate -and
+                $_.ExecutablePath -ieq $m.ExecutablePath -and [string]$_.CommandLine -eq [string]$m.CommandLine
+            } | Select-Object -First 1
+            if ($c) {
+                $forced = $true
+                Stop-Process -Id $c.ProcessId -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Start-Sleep -Milliseconds 300
     }
-    Start-Sleep -Milliseconds 300
     $rem = @(Get-OwnedChirpy $stopDirs)
     $stuck = @($running | Where-Object { $m = $_; $rem | Where-Object { $_.ProcessId -eq $m.ProcessId -and [string]$_.CreationDate -eq [string]$m.CreationDate } })
-    if ($stuck.Count) { Refuse 'Could not stop the running Chirpy copy cleanly. Close it from its tray icon and run Setup again.' }
+    if ($forced -or $stuck.Count) { Refuse 'Could not stop the running Chirpy copy cleanly. Close it from its tray icon and run Setup again.' }
     Say 'Stopped the copy that was running.'
 }
 
