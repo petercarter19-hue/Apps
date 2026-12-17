@@ -7,16 +7,17 @@ FIRST
 WHAT IT DOES
 - Hold [Left Alt], talk, let go: typed where my cursor is. Double-tap for hands-free, tap to stop, Esc cancels. Alt+Tab never starts it.
 - English only, American spelling. A second dictation into the same window within 2 minutes starts with a space (and a capital after . ? !).
-- Teach: I select a wrong word, hold Shift and tap [Left Alt], type the fix, press Enter. Never copy text in a terminal or code editor. Words it must spell right: [my name, my company].
+- Teach: I select a wrong word, hold Shift and tap [Left Alt], type the fix, press Enter. A fix can depend on the word or number next to it: "saw 6.1" becomes "Sol 6.1", but "I saw the dog" stays. Never copy text in a terminal or code editor. Words it must spell right: [my name, my company].
+- Learn my usual words: count the word pairs I say often, from my own History on this PC. When it hears a rare word that looks like one of my usual words in that spot, type the usual one. Never change my own fixes, my word list or numbers. Off when History is off; Clear history erases the counts.
 - A window with Home, History (search, Copy, Clear history), Words & fixes and Settings (a switch per feature, keys from a short list); a dark/light switch on Home; an icon by the clock (Open, Settings, Pause, Quit); a small light while it listens. Look: [calm teal, light first].
-- Plain messages: no microphone, a change that couldn't be saved, or an app that can't start each say what to do, in one sentence.
+- Plain messages: no microphone, a change that couldn't be saved, or an app that can't start each say what to do, in one sentence. If you can tell another app is using my hold key, show one card that says so, with a button to the key setting.
 
 DECISIONS ALREADY MADE
 - Speech: the free local NVIDIA Parakeet TDT 0.6B v2 model (int8, ONNX) with onnx-asr, on the CPU. Credit NVIDIA in a notices file that lists every part and its license. My own code is MIT, "Copyright (c) [year] [Chirpy]".
-- Typing: paste through the clipboard for about a second, then put my clipboard back. Say honestly on Home that Windows clipboard history or sync may still see it.
+- Typing: right before typing, check it's still the same box and selection. Paste through the clipboard for about a second, then put my clipboard back, and tell me if that failed. If my clipboard holds a picture, don't type: keep the picture and offer Retry, Replace clipboard or Close. Whenever it can't type, or can't save to History, show a card so I can copy my words. Say honestly on Home that Windows clipboard history or sync may still see it.
 - Saving: ONE careful way to save every file of mine (temporary copy, then swap; never write a file you couldn't read). A second start only reads.
-- Only one voice app may listen to the keys at a time: refuse to start, or quit, and say why.
-- Package: its own Python and the model, per user, no administrator. Installer: Inno Setup, unsigned, license page first, an UNCHECKED "Start when I sign in", and an uninstaller that asks whether to keep my words and history.
+- Only one copy of my app may listen to the keys at a time: if I start it again, the second one just brings up the first one's window.
+- Package: its own Python and the model, per user, no administrator. Installer: Inno Setup, unsigned, license page first, an UNCHECKED "Start when I sign in", and an uninstaller that asks whether to keep my words and history, and lists anything it couldn't remove.
 
 HOW TO WORK WITH ME
 - Plain English, short answers. Don't ask me technical questions.

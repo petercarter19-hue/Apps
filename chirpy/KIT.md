@@ -15,7 +15,9 @@ Prefer to read it on paper? There is a printable [PDF of this kit](docs/build-it
 
 - **Dictation anywhere.** Hold <kbd>Left Alt</kbd>, talk, let go. Your words are typed where the cursor is, with punctuation and capitals. Dictate again into the same window and it adds the space for you.
 - **Hands-free.** Double-tap the key and keep talking; tap once to stop. <kbd>Esc</kbd> cancels.
-- **Teach a word.** Select a word it got wrong, hold <kbd>Shift</kbd> and tap <kbd>Left Alt</kbd>, type the fix. It remembers.
+- **Teach a word.** Select a word it got wrong, hold <kbd>Shift</kbd> and tap <kbd>Left Alt</kbd>, type the fix. It remembers, and a fix can depend on the words or numbers next to it: "saw 6.1" becomes "Sol 6.1", but "I saw the dog" stays.
+- **Learns your usual words.** It notices word pairs you say often, and uses them when it hears a rare look-alike. It learns only from your own History on your PC, and Clear history erases what it learned.
+- **Careful typing.** It checks the box again before it types. If it can't type safely, it shows a card so you can copy your words, and a picture on your clipboard stays put.
 - **A real app.** Home, History, Words & fixes and Settings, light and dark, an icon by the clock, and a small glowing light while it listens.
 - **Private by design.** Your voice is turned into text on your PC, and your history stays there until you clear it. One honest catch: to type, it briefly uses the Windows clipboard (section 9).
 - **A real installer** you can hand to a friend.
@@ -26,7 +28,7 @@ Prefer to read it on paper? There is a printable [PDF of this kit](docs/build-it
 
 ## 2. What you need
 
-- **A Windows 10 or 11 PC** with about 5 GB free while you build, and a microphone (a headset is best; a laptop mic is fine).
+- **A Windows 11 PC (64-bit)** with about 5 GB free while you build, and a microphone (a headset is best; a laptop mic is fine). Windows 10 may work, but ours isn't tested there.
 - **An AI app that can build on your computer:** one that can create files and run programs, not just chat, for example Antigravity, Claude Code, Codex or Cursor. Your AI plan is the only thing you pay for.
 - **Windows Sandbox (recommended):** a free, throwaway copy of Windows inside Windows, where the AI tests installers and key presses without touching your real PC. It comes with Windows Pro; the AI turns it on for you (one restart). On Windows Home, skip it: the message covers that.
 
@@ -88,16 +90,17 @@ FIRST
 WHAT IT DOES
 - Hold [Left Alt], talk, let go: typed where my cursor is. Double-tap for hands-free, tap to stop, Esc cancels. Alt+Tab never starts it.
 - English only, American spelling. A second dictation into the same window within 2 minutes starts with a space (and a capital after . ? !).
-- Teach: I select a wrong word, hold Shift and tap [Left Alt], type the fix, press Enter. Never copy text in a terminal or code editor. Words it must spell right: [my name, my company].
+- Teach: I select a wrong word, hold Shift and tap [Left Alt], type the fix, press Enter. A fix can depend on the word or number next to it: "saw 6.1" becomes "Sol 6.1", but "I saw the dog" stays. Never copy text in a terminal or code editor. Words it must spell right: [my name, my company].
+- Learn my usual words: count the word pairs I say often, from my own History on this PC. When it hears a rare word that looks like one of my usual words in that spot, type the usual one. Never change my own fixes, my word list or numbers. Off when History is off; Clear history erases the counts.
 - A window with Home, History (search, Copy, Clear history), Words & fixes and Settings (a switch per feature, keys from a short list); a dark/light switch on Home; an icon by the clock (Open, Settings, Pause, Quit); a small light while it listens. Look: [calm teal, light first].
-- Plain messages: no microphone, a change that couldn't be saved, or an app that can't start each say what to do, in one sentence.
+- Plain messages: no microphone, a change that couldn't be saved, or an app that can't start each say what to do, in one sentence. If you can tell another app is using my hold key, show one card that says so, with a button to the key setting.
 
 DECISIONS ALREADY MADE
 - Speech: the free local NVIDIA Parakeet TDT 0.6B v2 model (int8, ONNX) with onnx-asr, on the CPU. Credit NVIDIA in a notices file that lists every part and its license. My own code is MIT, "Copyright (c) [year] [Chirpy]".
-- Typing: paste through the clipboard for about a second, then put my clipboard back. Say honestly on Home that Windows clipboard history or sync may still see it.
+- Typing: right before typing, check it's still the same box and selection. Paste through the clipboard for about a second, then put my clipboard back, and tell me if that failed. If my clipboard holds a picture, don't type: keep the picture and offer Retry, Replace clipboard or Close. Whenever it can't type, or can't save to History, show a card so I can copy my words. Say honestly on Home that Windows clipboard history or sync may still see it.
 - Saving: ONE careful way to save every file of mine (temporary copy, then swap; never write a file you couldn't read). A second start only reads.
-- Only one voice app may listen to the keys at a time: refuse to start, or quit, and say why.
-- Package: its own Python and the model, per user, no administrator. Installer: Inno Setup, unsigned, license page first, an UNCHECKED "Start when I sign in", and an uninstaller that asks whether to keep my words and history.
+- Only one copy of my app may listen to the keys at a time: if I start it again, the second one just brings up the first one's window.
+- Package: its own Python and the model, per user, no administrator. Installer: Inno Setup, unsigned, license page first, an UNCHECKED "Start when I sign in", and an uninstaller that asks whether to keep my words and history, and lists anything it couldn't remove.
 
 HOW TO WORK WITH ME
 - Plain English, short answers. Don't ask me technical questions.
@@ -121,7 +124,7 @@ After each step, try it with your real voice. If it works, say "Works. Next step
 
 ### Step 1. Talk and it types (2 to 3 h)
 
-Open Notepad, hold <kbd>Left Alt</kbd>: "Please send the report to the whole team by Friday." Let go. Then double-tap, say two sentences, tap to stop. Check Alt+Tab still works.
+Open Notepad, hold <kbd>Left Alt</kbd>: "Please send the report to the whole team by Friday." Let go. Then double-tap, say two sentences, tap to stop. Check Alt+Tab still works. Last, copy a picture and dictate: you get a card instead of typing, and your picture is still on the clipboard.
 
 If the AI restarted your PC to turn on Sandbox: open your AI app, open the same folder, and say "I restarted. Carry on with PLAN.md."
 
@@ -161,7 +164,7 @@ Open the app. Click all four pages, flip Dark mode on Home, choose another key i
 
 Say: "Run the installer in the Sandbox and show me a picture of every page, then the uninstall question." Check every sentence is true. Then: "Where is Setup.exe? I'll install it on my PC now." If Windows warns, choose *More info*, then *Run anyway*: that's normal for a free, unsigned app. (On Windows Home: say "Where is Setup.exe?", run it yourself and check each page against the pictures.)
 
-These screenshots show an earlier setup build. The Chirpy 1.1.2 installer shows version 1.1.2 in its title.
+These pictures show an earlier setup build. The Chirpy 1.1.2 installer shows version 1.1.2 in its title.
 
 ![Setup: the license page](docs/kit/setup-license.jpg)
 
@@ -213,13 +216,15 @@ Tell the AI what you did and what happened, and ask it to read the app's log (Se
 | Teach switched my keyboard language | "Shift + Alt switched my Windows language. Swallow it only when it's used as Teach." |
 | Two dictations glued together ("today.Next") | "Put a space before my next dictation in the same window." |
 | The window is blank | "The window came back blank. Restore it the way the taskbar button does." |
+| A card says your clipboard has an image | Choose *Replace clipboard* to swap the picture for your words, or copy some text and choose *Retry*. |
+| A card says another app is using your key | Close the other app, or pick a different hold key in Settings. |
 | "Couldn't save this change" | Close anything holding the app's files open (a sync tool, an editor) and try again. |
 
 ### Pitfalls we hit, so you don't
 
 - **Starting from scratch twice.** Our first free version was a separate app and never felt right. If you already have an app, make the free one a lighter edition of it.
 - **Leftover test copies.** Forty forgotten test copies made text come out twice. Tests must close what they open.
-- **Two voice apps, one key.** Both type everything. Only one may run; the message handles it.
+- **Two voice apps, one key.** Both type everything. Close one, or give yours a different key. The message asks the AI to have the app warn you when it can tell.
 - **Testing on your real PC.** A clean Windows finds what yours hides (ours needed extra Microsoft files). Test in the Sandbox, early.
 - **Promises the code can't keep.** "Nothing leaves this computer" wasn't true of the clipboard. Say only what's true.
 - **Checks that never end.** Our outside checks ran twelve rounds until we wrote down what "good enough" means. Write it first.
@@ -227,7 +232,7 @@ Tell the AI what you did and what happened, and ask it to read the app's log (Se
 ## 9. Stay safe
 
 - **Your microphone.** It listens only while you hold the key or have hands-free on, and the light shows it. Get people's OK before dictating their voices.
-- **The clipboard.** To type, the app puts your words on the clipboard for about a second, then tries to put back what you had copied (pictures may not come back). If Windows clipboard history or sync is on, Windows may keep that text.
+- **The clipboard.** To type, the app puts your words on the clipboard for about a second, then tries to put back what you had copied, and tells you if it can't. If you had copied a picture, it doesn't type: it keeps the picture and asks what to do. If Windows clipboard history or sync is on, Windows may keep that text.
 - **Your history** and the word-pair counts Chirpy learns from it stay on your PC until you press Clear history.
 - **Test away from your real PC.** Installs and key tests go in the Sandbox.
 - **Unsigned installer.** Windows warns once (*More info*, *Run anyway*). Never turn your antivirus off for it.

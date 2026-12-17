@@ -27,7 +27,7 @@ A small number by the clock tells you how much memory your computer is using. Re
 
 - **A number by the clock:** your memory use in %, updated every second. Green when things are calm, amber when busy, red when nearly full. When memory gets very full, the tile pulses red once, and that's all the nagging it does. A second tile for CPU is one click away.
 - **A hover card:** rest your mouse on a tile to see memory and CPU meters, the app that grew the most in the last ten minutes, and the top ten apps. Each app is one row, the way Task Manager groups them, so your web browser is one line, not forty.
-- **Two-click End:** the first click turns the button red and asks "End?", the second ends the app. Windows' own parts are locked so you can't break anything by accident.
+- **Two-click End:** the first click turns the button red and asks "End?", the second ends the app. If the app starts or closes programs between your two clicks, it asks again. Windows' own parts are locked so you can't break anything by accident.
 - **Small comforts:** click the tile to keep the card open, right-click for a menu, light and dark looks that follow Windows. It starts when you sign in, it's in your Start menu, and opening it again restarts it.
 - **One file:** the finished app is a single file you double-click. It needs nothing else installed.
 
@@ -37,7 +37,7 @@ Building it takes about an hour and a half, mostly waiting. You'll send about ha
 
 ## 2. 🧰 What you need
 
-- **A Windows 11 PC** with about 1.1 GB of free space. That's Microsoft's free building tools (about 784 MB) plus the project. The finished app itself is one file of about 49 MB.
+- **A Windows 10 or 11 PC (64-bit)** with about 1.1 GB of free space. That's Microsoft's free building tools (about 784 MB) plus the project. The finished app itself is one file of about 49 MB.
 - **An AI app that can build on your computer:** one that can create files and run programs for you, not just chat, for example Antigravity, Claude Code, Codex or Cursor. Any of them works; nothing here is tied to one. You'll need a plan for it, if it needs one. The AI does the building. It's the only thing you pay for.
 - No graphics card, no microphone, and no AI models to download.
 
@@ -100,15 +100,15 @@ WHAT IT DOES
 - A small tile by the clock showing memory % as a number I can read. A second tile for CPU % is off at first; I can turn it on from the right-click menu. Colors: [green under 60, amber to 85, red above]. When memory goes over [90%], the memory tile pulses red once. No other nagging.
 - Hover a tile and a card slides up: memory and CPU meters, "biggest grower in the last 10 minutes", and the top [ten] apps by memory, grouped the way Task Manager groups them (one row per app, not forty). Hovering the CPU tile sorts the list by CPU.
 - Each row has an End button. Ending takes two clicks: the first turns the button into a red "End?", the second ends the app. Moving away or waiting a few seconds cancels.
-- Click a tile to pin the card open; Esc or a click elsewhere closes it. Right-click a tile for a menu: Show CPU tile, Start with Windows, Open Task Manager, Remove from this PC, Quit.
+- Click a tile to pin the card open; Esc or a click elsewhere closes it. Right-click a tile for a menu: Show CPU tile, Start with Windows, Open Task Manager, About, Remove from this PC, Quit.
 - Easy to find and restart: put it in my Start menu, turn on Start with Windows the first time it runs, and make opening it again restart it (the old copy quits and a fresh one starts). The first time it runs, show a short Windows notice saying where it is.
 - It follows the Windows light or dark setting, and uses almost nothing while the card is closed.
 
 SAFETY
 - Never end anything without my two clicks. Windows' own system parts show a lock instead of an End button. Windows Explorer (my taskbar and desktop) gets "Restart" instead of "End".
-- End must never close the wrong program. Windows reuses process numbers, so check each process is still the one I picked right before ending it. Only end programs that belong to my own account in my own sign-in, never another user's, and never sweep in Windows' own parts or Explorer. "As administrator" makes the same checks, for the person who clicked End, even if someone types in a different administrator's password.
+- End must never close the wrong program. Windows reuses process numbers, so check each process is still the one I picked right before ending it. The second click ends only what I saw at the first click: if that app has started or closed any programs in between, ask me again. Only end programs that belong to my own account in my own sign-in, never another user's, and never sweep in Windows' own parts or Explorer. "As administrator" makes the same checks, for the person who clicked End, even if someone types in a different administrator's password.
 - If Windows refuses to end something, say so on the card and offer to try again as administrator, with the normal Windows permission prompt. Never fail silently: show problems on the card and write them to a log.
-- It never deletes my documents or photos and never sends anything anywhere. Choosing "Remove from this PC" in the menu deletes only the app's own settings, log and preview pictures and its Start menu shortcut.
+- It never deletes my documents or photos and never sends anything anywhere. Choosing "Remove from this PC" in the menu deletes only the app's own settings, log and preview pictures and its Start menu shortcut. If something can't be removed, list it and let me try again or cancel.
 - Tests only ever end a test program you make for the purpose, never my real apps. Tests never take pictures of my real screen, move my mouse or press real keys: use the app's own pictures of itself instead.
 
 FIT MY SCREEN
@@ -212,7 +212,7 @@ Always tell the AI what you did and what you saw, and ask it to read the log. It
 - **"As administrator" is for when you mean it.** Windows asks first; say yes only for an app you know.
 - **Tests use a test program, never your apps.** The message tells the AI to test End on a program it makes for the purpose.
 - **Keep a backup of the working copy.** Before you ask for a big change, say "save a copy of the working app first," so you can always go back to the version that worked.
-- **Nothing leaves your computer.** The app only reads your PC's own numbers. It never deletes your documents or photos and never sends anything. If you choose **Remove from this PC** in the menu, it deletes only its own settings, log and preview pictures and its Start menu shortcut.
+- **Nothing leaves your computer.** The app only reads your PC's own numbers. It never deletes your documents or photos and never sends anything. If you choose **Remove from this PC** in the menu, it deletes only its own settings, log and preview pictures and its Start menu shortcut. If something can't be removed, it lists what's left and lets you try again.
 - **Only download from trusted sources.** The message tells the AI to get its building tools from Microsoft or other well-known sources.
 
 ## 10. 🎁 Give it to a friend
@@ -228,7 +228,7 @@ Make a friend version of my app that I can send as one zip. Build it in a separa
 ```
 
 > [!NOTE]
-> **What's Windows Sandbox?** Windows Sandbox is a clean, throwaway copy of Windows inside your PC: a perfect stand-in for your friend's computer. It comes with Windows 11 Pro. Turn it on under Start › "Turn Windows features on or off" › Windows Sandbox, then restart. Share the zip from Google Drive or OneDrive with just your friend's email.
+> **What's Windows Sandbox?** Windows Sandbox is a clean, throwaway copy of Windows inside your PC: a perfect stand-in for your friend's computer. It comes with Windows 10 and 11 Pro. Turn it on under Start › "Turn Windows features on or off" › Windows Sandbox, then restart. Share the zip from Google Drive or OneDrive with just your friend's email.
 
 ## 11. 📖 Words you'll hear
 
